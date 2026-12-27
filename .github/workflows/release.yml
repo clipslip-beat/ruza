@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 75
     steps:
       # Official actions/checkout v6.0.2; never persist write credentials.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Tag must match the workspace version
@@ -51,7 +51,7 @@ jobs:
     timeout-minutes: 60
     steps:
       # Official actions/checkout v6.0.2; never persist write credentials.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Install locked Rust toolchain
@@ -86,7 +86,7 @@ jobs:
       contents: write
     steps:
       # Official actions/checkout v6.0.2; never persist write credentials.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Install locked Rust toolchain
