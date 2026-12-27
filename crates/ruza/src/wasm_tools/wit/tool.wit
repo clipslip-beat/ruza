@@ -1,0 +1,20 @@
+package ruza:tool-plugin@0.1.0;
+
+interface host {
+  /// Read a UTF-8 file relative to the explicitly granted workspace root.
+  read-file: func(path: string) -> result<string, string>;
+  /// Write a UTF-8 file relative to the explicitly granted workspace root.
+  write-file: func(path: string, content: string) -> result<_, string>;
+  /// List entry names in a directory relative to the granted workspace root.
+  list-dir: func(path: string) -> result<list<string>, string>;
+  /// Emit a best-effort live progress line to run watchers.
+  progress: func(text: string);
+  /// Perform a bounded HTTP request to an explicitly allowlisted host.
+  http-request: func(method: string, url: string, body: option<string>) -> result<string, string>;
+}
+
+world tool-plugin {
+  import host;
+  /// Receives the validated JSON input string and returns a JSON output string or error message.
+  export execute: func(input-json: string) -> result<string, string>;
+}

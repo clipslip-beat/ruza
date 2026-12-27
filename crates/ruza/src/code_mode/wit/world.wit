@@ -1,0 +1,15 @@
+package ruza:js-code-mode@0.1.0;
+interface tools {
+  call: func(name: string, args-json: string) -> result<string, string>;
+}
+world backend {
+  import tools;
+  export run: func(source: string) -> result<string, string>;
+}
+
+// Versioned opt-in: no ambient time, randomness, or mutable external state.
+// Every call starts from fresh component state and reconstructs from host results.
+world backend-resumable {
+  include backend;
+  export run-resumable-v1: func(source: string) -> result<string, string>;
+}

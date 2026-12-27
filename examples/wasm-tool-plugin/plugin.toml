@@ -1,0 +1,8 @@
+id = "word_stats"
+version = "1"
+description = "Count lines, words, and bytes of a workspace file inside a capability-sandboxed WASM plugin"
+wasm = "target/wasm32-unknown-unknown/release/ruza_wasm_word_stats.wasm"
+read_only = true
+allow_read_fs = true
+input_schema = '{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}'
+output_schema = '{"type":"object","properties":{"lines":{"type":"integer"},"words":{"type":"integer"},"bytes":{"type":"integer"}},"required":["lines","words","bytes"]}'

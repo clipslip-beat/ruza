@@ -1,0 +1,59 @@
+name: Docs
+
+# Publishes the API documentation of every crate to GitHub Pages from main. Released crates also
+# get documentation on docs.rs, built from the same sources.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build API docs
+    # Pages needs a public repository; ci.yml already checks rustdoc on every change.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      # Official actions/checkout v6.0.2; never persist write credentials.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Install locked Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Build rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo +1.97.1 doc --workspace --no-deps --locked \
+            --features ruza/mcp,ruza/iroh,ruza/otel,ruza/code-mode,ruza/wasm,ruza/code-mode-wasm
+          # The site root opens the SDK crate.
+          printf '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=ruza/index.html"><title>Ruza API docs</title><a href="ruza/index.html">Ruza API docs</a>\n' > target/doc/index.html
+      # Official actions/configure-pages v6.0.0.
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d
+      # Official actions/upload-pages-artifact v5.0.0.
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
+        with:
+          path: target/doc
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # Official actions/deploy-pages v5.0.1.
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346

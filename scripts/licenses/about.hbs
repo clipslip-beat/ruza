@@ -1,0 +1,19 @@
+Third-party software in the prebuilt `ruza` binaries
+====================================================
+
+Ruza itself is licensed under MIT or Apache-2.0; see LICENSE-MIT and LICENSE-APACHE.
+The binaries also contain the following components under their own licenses.
+Where a text below has a blank such as `<copyright holders>`, the component ships no copyright
+line; its authors are listed next to its name.
+{{#each licenses}}
+
+--------------------------------------------------------------------------------
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  - {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}{{#if crate.authors}}, by {{#each crate.authors}}{{#unless @first}}, {{/unless}}{{{this}}}{{/each}}{{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

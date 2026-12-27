@@ -1,0 +1,87 @@
+name: CI
+
+# Branches are covered by their pull request; pushes run CI on main only, so no commit is tested twice.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: ${{ matrix.name }} / Linux
+    strategy:
+      # One failing stage must not hide the results of the others.
+      fail-fast: false
+      matrix:
+        include:
+          - stage: lint
+            name: Lint and docs
+          - stage: test
+            name: All-features tests
+          - stage: minimal
+            name: Minimal-feature tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # Official actions/checkout v6.0.2; never persist write credentials.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      # A full disk makes the linker die with SIGBUS, so drop unused preinstalled SDKs before the
+      # stages that link test binaries.
+      - name: Free runner disk space
+        if: matrix.stage != 'lint'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - name: Install locked Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy
+      # Swatinem/rust-cache v2.9.3. Caches compiled dependencies only; the workspace crates are
+      # always rebuilt. Pull requests read the cache of main and never write one.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ matrix.stage }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Verify
+        # Sandbox tests fail instead of skipping when Landlock is unavailable on the runner.
+        env:
+          RUZA_REQUIRE_SANDBOX: "1"
+          STAGE: ${{ matrix.stage }}
+        run: ./scripts/verify.sh "$STAGE"
+      - name: Show disk use
+        if: always()
+        run: df -h /
+
+  package:
+    name: Crates package / Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # Official actions/checkout v6.0.2; never persist write credentials.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Install locked Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+      # Swatinem/rust-cache v2.9.3, used as in the job above.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Builds every crate from its packaged sources, as crates.io will.
+      - name: Package every crate
+        # Packaged crates do not inherit the workspace profile, so turn debug info off here too.
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo +1.97.1 package --workspace --locked
+      - name: Show disk use
+        if: always()
+        run: df -h /

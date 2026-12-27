@@ -1,0 +1,71 @@
+name: Dependencies
+
+# Checks the locked dependencies against the RustSec advisory database and the accepted licenses.
+# The weekly run catches advisories published after a dependency was merged, and new releases of
+# dependencies that break the published crates: their users resolve the newest compatible versions,
+# not this repository's Cargo.lock.
+on:
+  pull_request:
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - scripts/licenses/**
+      - scripts/third-party-licenses.sh
+      - .github/workflows/dependencies.yml
+  push:
+    branches: [main]
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - scripts/licenses/**
+      - scripts/third-party-licenses.sh
+      - .github/workflows/dependencies.yml
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependencies-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Advisories and licenses
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # Official actions/checkout v6.0.2; never persist write credentials.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Install locked Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Install checkers
+        run: |
+          cargo +1.97.1 install --locked cargo-audit --version 0.23.0
+          cargo +1.97.1 install --locked cargo-about --version 0.9.3 --features cli
+      # Fails on vulnerabilities; unmaintained and yanked crates are reported as warnings.
+      - name: Audit advisories
+        run: cargo audit
+      - name: Check licenses
+        run: ./scripts/third-party-licenses.sh "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt"
+
+  newest:
+    name: Build with the newest compatible dependencies
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # Official actions/checkout v6.0.2; never persist write credentials.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Install locked Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Build
+        run: |
+          cargo +1.97.1 update
+          cargo +1.97.1 check --workspace --all-features
