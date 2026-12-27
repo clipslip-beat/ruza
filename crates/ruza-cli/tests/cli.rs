@@ -964,7 +964,7 @@ async fn resolve_reconciles_unknown_calls_by_thread_or_run_id() {
         RunStatus::Failed
     );
 
-    // 2. Resolve via explicit `run_...` and `cal_...` with `--output <JSON>`.
+    // 2. Resolve via explicit run and call IDs with `--output <JSON>`.
     let out2 = clean_cli_command(dir.path())
         .args([
             "resolve",

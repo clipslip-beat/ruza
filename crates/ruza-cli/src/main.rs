@@ -338,7 +338,8 @@ struct ResolveArgs {
     session: SessionArgs,
     /// Run ID (`run_...`) or session ID (`thr_...`); inspects all project sessions when omitted.
     id: Option<String>,
-    /// Tool call ID (`cal_...`); optional when the run has a single unknown call.
+    /// Tool call ID as this command lists it (`nod_...:1:0`, or `cal_...` in a workflow); optional
+    /// when the run has a single unknown call.
     call_id: Option<String>,
     /// Mark the interrupted call as failed.
     #[arg(long, conflicts_with = "output")]

@@ -25,7 +25,7 @@ cargo run --locked -p ruza --example crash_recovery
 
 > [!IMPORTANT]
 > Ruza 目前处于 Alpha 开发者预览阶段（`0.1.0-alpha.1`）。API 与 SQLite 表结构仍在变动中，
-> 各个 crate 尚未发布到 crates.io，也尚未经过生产环境的实战检验。
+> 也尚未经过生产环境的实战检验。
 > 已验证与未验证的范围请参见[项目状态](#项目状态)。
 
 **运行时：**
@@ -54,25 +54,23 @@ Ruza 需要 Rust 1.97.1 或更高版本。支持 macOS 和 Linux；在 Windows �
 
 ### 作为库使用
 
-在各个 crate 发布到 crates.io 之前，请通过 Git 仓库依赖：
-
 ```toml
 [dependencies]
-ruza = { git = "https://github.com/clipslip-beat/ruza" }
+ruza = "0.1.0-alpha.1"
 ```
 
 接下来请参阅[使用 SDK 构建](#使用-sdk-构建)。各 crate 为 MCP、OpenTelemetry、代码模式、WebAssembly 工具以及对等网络提供了可选特性；参见 [SDK Cargo 特性](#sdk-cargo-特性)。
 
 ### `ruza` 命令
 
-该命令可通过 HTTP 暴露运行时、创建应用项目，并附带一个示例终端 Agent。它使用 `rust-toolchain.toml` 中锁定的工具链从源码构建（由 `rustup` 自动安装）：
+该命令可通过 HTTP 暴露运行时、创建应用项目，并附带一个示例终端 Agent。只有显式指定版本号，Cargo 才会安装预发布版本：
 
 ```sh
-git clone https://github.com/clipslip-beat/ruza.git
-cd ruza
-cargo install --locked --path crates/ruza-cli                          # default features
-cargo install --locked --path crates/ruza-cli --features iroh,wasm     # add optional features
+cargo install --locked ruza-cli --version 0.1.0-alpha.1                          # default features
+cargo install --locked ruza-cli --version 0.1.0-alpha.1 --features iroh,wasm     # add optional features
 ```
+
+[releases 页面](https://github.com/clipslip-beat/ruza/releases)提供了适用于 x86-64 Linux 和 Apple Silicon Mac 的预构建二进制文件，已内置 `iroh` 与 `wasm` 特性。macOS 二进制文件未经过公证（notarized）。如需从克隆的仓库源码构建，请运行 `cargo install --locked --path crates/ruza-cli`；`rustup` 会自动安装 `rust-toolchain.toml` 中锁定的工具链。
 
 `ruza` 命令的 Cargo 特性：
 
@@ -597,7 +595,7 @@ ruza doctor                                  # verify config, provider keys, OS 
 ```sh
 ruza resolve                                   # list unknown calls in this project's sessions
 ruza resolve run_0193… --failed --message "never reached the API"
-ruza resolve run_0193… cal_0193… --output '{"status":"sent"}'   # it did happen; record the result
+ruza resolve run_0193… nod_0193…:1:0 --output '{"status":"sent"}'   # it did happen; record the result
 ruza resolve run_0193… --output '"sent"' --end  # record it, but end the run there
 ```
 

@@ -38,7 +38,7 @@ cargo run --locked -p ruza --example crash_recovery
 
 > [!IMPORTANT]
 > Ruza is an alpha developer preview (`0.1.0-alpha.1`). APIs and the SQLite schema still change,
-> crates are not yet published to crates.io, and nothing has been battle-tested in production.
+> and nothing has been battle-tested in production.
 > See [Status](#status) for what is verified and what is not.
 
 **The runtime:**
@@ -68,11 +68,9 @@ is unavailable.
 
 ### The library
 
-Until the crates are on crates.io, depend on the repository:
-
 ```toml
 [dependencies]
-ruza = { git = "https://github.com/clipslip-beat/ruza" }
+ruza = "0.1.0-alpha.1"
 ```
 
 Continue with [Building with the SDK](#building-with-the-sdk). The crates have optional features
@@ -82,15 +80,17 @@ for MCP, OpenTelemetry, Code Mode, WebAssembly tools, and peer networking; see
 ### The `ruza` command
 
 The command serves the runtime over HTTP, creates application projects, and includes an example
-terminal agent. It builds from source with the toolchain pinned in `rust-toolchain.toml`, which
-`rustup` installs automatically:
+terminal agent. Cargo installs a pre-release only when you name its version:
 
 ```sh
-git clone https://github.com/clipslip-beat/ruza.git
-cd ruza
-cargo install --locked --path crates/ruza-cli                          # default features
-cargo install --locked --path crates/ruza-cli --features iroh,wasm     # add optional features
+cargo install --locked ruza-cli --version 0.1.0-alpha.1                          # default features
+cargo install --locked ruza-cli --version 0.1.0-alpha.1 --features iroh,wasm     # add optional features
 ```
+
+Prebuilt binaries for x86-64 Linux and Apple silicon Macs, with `iroh` and `wasm` included, are on
+the [releases page](https://github.com/clipslip-beat/ruza/releases). The macOS binary is not
+notarized. To build from a clone, run `cargo install --locked --path crates/ruza-cli`; `rustup`
+installs the toolchain pinned in `rust-toolchain.toml`.
 
 Its Cargo features:
 
@@ -790,7 +790,7 @@ failed or had no effect, `c` to record that it completed, or `/resolve`) or from
 ```sh
 ruza resolve                                   # list unknown calls in this project's sessions
 ruza resolve run_0193… --failed --message "never reached the API"
-ruza resolve run_0193… cal_0193… --output '{"status":"sent"}'   # it did happen; record the result
+ruza resolve run_0193… nod_0193…:1:0 --output '{"status":"sent"}'   # it did happen; record the result
 ruza resolve run_0193… --output '"sent"' --end  # record it, but end the run there
 ```
 
