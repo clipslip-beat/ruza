@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
-      # Official actions/checkout v6.0.2; never persist write credentials.
+      # Official actions/checkout v7.0.1; never persist write credentials.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -50,7 +50,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      # Official actions/checkout v6.0.2; never persist write credentials.
+      # Official actions/checkout v7.0.1; never persist write credentials.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -85,7 +85,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Official actions/checkout v6.0.2; never persist write credentials.
+      # Official actions/checkout v7.0.1; never persist write credentials.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false

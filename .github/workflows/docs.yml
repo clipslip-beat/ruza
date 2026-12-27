@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      # Official actions/checkout v6.0.2; never persist write credentials.
+      # Official actions/checkout v7.0.1; never persist write credentials.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -38,7 +38,7 @@ jobs:
           printf '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=ruza/index.html"><title>Ruza API docs</title><a href="ruza/index.html">Ruza API docs</a>\n' > target/doc/index.html
       # Official actions/configure-pages v6.0.0.
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d
-      # Official actions/upload-pages-artifact v5.0.0.
+      # Official actions/upload-pages-artifact v5.0.1.
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
         with:
           path: target/doc
