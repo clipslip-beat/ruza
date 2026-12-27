@@ -36,7 +36,7 @@ hyper-util = { version = "0.1.21", features = ["tokio", "service"], optional = t
 
 [dev-dependencies]
 ruza-client = { path = "../ruza-client" }
-rig-core = "0.46.0"
+rig-core = "0.47.2"
 schemars = "1.2.3"
 reqwest = { version = "0.13.5", features = ["json", "query"] }
 tokio-tungstenite = "0.29.0"
