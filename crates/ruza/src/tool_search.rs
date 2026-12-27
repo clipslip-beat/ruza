@@ -161,9 +161,8 @@ pub(crate) fn loaded_tools(messages: &[Arc<Message>]) -> BTreeSet<String> {
 
 /// Version of the search tool for one catalog, so each agent pins its own.
 pub(crate) fn catalog_version(catalog: &[CatalogEntry]) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(serde_json::to_vec(catalog).expect("serializable catalog"));
-    format!("1-{}", &format!("{digest:x}")[..16])
+    let json = serde_json::to_vec(catalog).expect("serializable catalog");
+    format!("1-{}", &crate::digest::sha256_hex(json)[..16])
 }
 
 #[cfg(test)]

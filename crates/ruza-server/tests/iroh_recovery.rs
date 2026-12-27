@@ -66,7 +66,10 @@ where
             .map(|event| format!("data: {event}\n\n"))
             .collect::<String>();
         let mut framer = payload.framing.framer().unwrap();
-        let mut frames = framer.push(bytes.as_bytes()).collect::<Vec<_>>();
+        let mut frames = framer
+            .push(bytes.as_bytes())
+            .map(|frame| frame.unwrap())
+            .collect::<Vec<_>>();
         frames.extend(framer.finish());
         rig_core::driver::Opening::ready(rig_core::driver::Opened::new(futures_util::stream::iter(
             frames.into_iter().map(Ok),

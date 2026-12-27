@@ -481,7 +481,6 @@ impl Runtime {
 
 // Resolution receipts identify the full control command without duplicating its private result.
 fn resolution_command_fingerprint(body: &str) -> Result<String> {
-    use sha2::{Digest, Sha256};
     fn canonical(value: serde_json::Value) -> serde_json::Value {
         match value {
             serde_json::Value::Object(object) => {
@@ -499,8 +498,8 @@ fn resolution_command_fingerprint(body: &str) -> Result<String> {
     }
     let value: serde_json::Value = decode(body)?;
     Ok(format!(
-        "sha256:{:x}",
-        Sha256::digest(serde_json::to_vec(&canonical(value))?)
+        "sha256:{}",
+        crate::digest::sha256_hex(serde_json::to_vec(&canonical(value))?)
     ))
 }
 

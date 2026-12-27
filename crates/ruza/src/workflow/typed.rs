@@ -3,7 +3,6 @@ use crate::{Registry, Result, ToolContext};
 use schemars::JsonSchema;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{future::Future, marker::PhantomData, pin::Pin, sync::Arc};
 
 type StepHandler<I, O> =
@@ -166,7 +165,7 @@ where
         } else {
             STATELESS_STEP_PREFIX
         };
-        let tool_id = format!("{prefix}{:x}", Sha256::digest(identity));
+        let tool_id = format!("{prefix}{}", crate::digest::sha256_hex(identity));
         Ok(Self {
             id,
             version,

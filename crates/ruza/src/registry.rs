@@ -1059,7 +1059,6 @@ impl Registry {
         tool_version: impl Into<String>,
         binding: crate::delegation::DelegateBinding,
     ) -> Result<()> {
-        use sha2::{Digest, Sha256};
         binding.validate()?;
         let crate::delegation::AgentAddress::Remote { node, .. } = &binding.address else {
             return Err(Error::Invalid(
@@ -1089,9 +1088,10 @@ impl Registry {
             ));
         }
         // Include every frozen binding field in the identity persisted by the launching tool.
-        let digest = Sha256::digest(serde_json::to_vec(&(&tool_id, &tool_version, &binding))?);
+        let digest =
+            crate::digest::sha256_hex(serde_json::to_vec(&(&tool_id, &tool_version, &binding))?);
         let workflow = Workflow::new(
-            format!("{BACKGROUND_AGENT_WORKFLOW_PREFIX}{digest:x}"),
+            format!("{BACKGROUND_AGENT_WORKFLOW_PREFIX}{digest}"),
             &tool_version,
             WorkflowNode::delegate("remote_agent", binding),
         );

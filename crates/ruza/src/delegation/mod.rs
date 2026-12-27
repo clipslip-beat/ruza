@@ -17,9 +17,5 @@ pub(crate) fn local_peer(workspace: &WorkspaceIdentity) -> String {
 }
 
 pub(crate) fn agent_definition_hash(snapshot: &serde_json::Value) -> crate::Result<String> {
-    use sha2::{Digest, Sha256};
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(snapshot)?)
-    ))
+    Ok(crate::digest::sha256_hex(serde_json::to_vec(snapshot)?))
 }

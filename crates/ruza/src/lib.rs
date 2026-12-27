@@ -97,6 +97,7 @@ pub mod config;
 pub mod context;
 mod definitions;
 pub mod delegation;
+mod digest;
 pub mod error_codes;
 pub mod eval;
 mod events;

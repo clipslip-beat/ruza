@@ -71,15 +71,14 @@ fn prepared(state: &mut AgentRun) -> (rig_agent::run::PreparedRequest, Completio
     let prepared = prepare_request(
         &RunSpec::new(),
         &Default::default(),
+        (*prompt).clone(),
         &history,
         defs,
         None,
         None,
     )
     .unwrap();
-    let request = prepared
-        .clone()
-        .apply(CompletionRequest::new((*prompt).clone()));
+    let request = prepared.request.clone();
     (prepared, request)
 }
 fn resume(
@@ -89,7 +88,7 @@ fn resume(
     marker: &str,
 ) {
     state
-        .model_response(ModelTurn::from_response(response, prepared))
+        .model_response(ModelTurn::from_policy(response, prepared.policy.clone()))
         .unwrap();
     let saved = serde_json::to_string(state).unwrap();
     assert!(saved.contains(marker));

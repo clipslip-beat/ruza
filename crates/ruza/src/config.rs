@@ -916,7 +916,6 @@ mod tests {
     #[tokio::test]
     async fn zero_retry_budget_keeps_native_description_hash_identical_to_legacy_snapshot() {
         use crate::processors::ProcessorRef;
-        use sha2::{Digest, Sha256};
 
         let dir = tempfile::tempdir().unwrap();
         let mut registry = Registry::new();
@@ -979,10 +978,7 @@ mod tests {
             }
             let snapshot = runtime.resolve_agent_snapshot(reference).await.unwrap();
             assert_eq!(snapshot, expected);
-            let old_hash = format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(&expected).unwrap())
-            );
+            let old_hash = crate::digest::sha256_hex(serde_json::to_vec(&expected).unwrap());
             assert_eq!(
                 runtime
                     .describe_agent(reference)
@@ -1004,10 +1000,7 @@ mod tests {
                 .remove("max_processor_retries"),
             Some(serde_json::json!(1))
         );
-        let without_budget = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
-        );
+        let without_budget = crate::digest::sha256_hex(serde_json::to_vec(&snapshot).unwrap());
         assert_ne!(
             runtime
                 .describe_agent(&changed)

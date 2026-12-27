@@ -2,7 +2,6 @@ use crate::code_mode::{CodeModeBackend, CodeModeBridge, CodeModeLimits};
 use crate::wasm_tools::cache::WasmAotCache;
 use futures::future::BoxFuture;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::Read,
@@ -68,8 +67,8 @@ impl WasmtimeBackend {
             return Err(invalid("component size limit exceeded"));
         }
         let identity = format!(
-            "wasmtime-51:js-bridge-v1:sha256:{:x}",
-            Sha256::digest(&bytes)
+            "wasmtime-51:js-bridge-v1:sha256:{}",
+            crate::digest::sha256_hex(&bytes)
         );
         let mut config = Config::new();
         config

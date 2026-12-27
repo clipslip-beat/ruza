@@ -849,8 +849,16 @@ mod tests {
             json!({"type":"object"}),
         ))];
         state.advertise_tools(1, tools.clone());
-        let prepared =
-            prepare_request(&RunSpec::new(), &Default::default(), &[], tools, None, None).unwrap();
+        let prepared = prepare_request(
+            &RunSpec::new(),
+            &Default::default(),
+            "user request",
+            &[],
+            tools,
+            None,
+            None,
+        )
+        .unwrap();
         let mut candidate = ScriptedTurn::text("rejected body")
             .with_tool_call(
                 "private-call",
@@ -860,7 +868,7 @@ mod tests {
             .into_model_turn(prepared.policy)
             .unwrap();
         candidate.raw = json!({"private_provider_data":{"signed":"non-projectable raw payload"}});
-        candidate.response_id = Some("provider-response".into());
+        candidate.identity.response_id = Some("provider-response".into());
         let input = EffectiveAgentRequest {
             instructions: "instructions".into(),
             messages: vec![Arc::new(Message::user("user request"))],
@@ -905,7 +913,7 @@ mod tests {
         assert_eq!(review.next_processor, 1);
         assert_eq!(review.revision, 7);
         assert_eq!(
-            review.candidate.response_id.as_deref(),
+            review.candidate.identity.response_id.as_deref(),
             Some("provider-response")
         );
         assert_eq!(

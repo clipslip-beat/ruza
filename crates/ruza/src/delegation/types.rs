@@ -113,8 +113,7 @@ impl SubmitRequest {
         Ok(())
     }
     pub fn request_hash(&self) -> Result<String> {
-        use sha2::{Digest, Sha256};
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
+        Ok(crate::digest::sha256_hex(serde_json::to_vec(self)?))
     }
 }
 

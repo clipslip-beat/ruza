@@ -10,7 +10,6 @@ use crate::{Error, Result, ToolContext, ToolDefinition};
 use cache::WasmAotCache;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::Read,
@@ -228,7 +227,7 @@ impl WasmTool {
             return Err(invalid("WASM binary size exceeds limit"));
         }
         let abi = detect_abi(bytes)?;
-        let sha256 = format!("{:x}", Sha256::digest(bytes));
+        let sha256 = crate::digest::sha256_hex(bytes);
         let resolved_caps = resolve_capabilities(capabilities)?;
         let engine = build_engine(limits.max_stack_bytes)?;
         let (artifact, cache_hit) = match abi {

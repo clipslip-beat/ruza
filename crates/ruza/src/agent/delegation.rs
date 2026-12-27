@@ -46,7 +46,7 @@ impl crate::Runtime {
             || row.get::<String, _>(4) != child.request.binding.address.agent().version
             || decode::<serde_json::Value>(row.get(2))?
                 != serde_json::json!({"input":child.request.input})
-            || row.get::<String, _>(7) != "0.46.0"
+            || !super::reads_checkpoints_of(row.get(7))
         {
             return Err(Error::Conflict("delegation payload mismatch".into()));
         }

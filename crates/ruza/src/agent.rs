@@ -348,6 +348,35 @@ fn encode_agent_state(checkpoint: &AgentCheckpoint) -> Result<String> {
     })?)
 }
 
+/// The Rig release whose run states this build writes.
+const RIG_VERSION: &str = "0.47.2";
+
+/// Whether this build reads agent checkpoints started under a Rig release; see [`upgrade_run_state`].
+fn reads_checkpoints_of(rig_version: &str) -> bool {
+    matches!(rig_version, "0.46.0" | RIG_VERSION)
+}
+
+/// Rewrites a run state stored under Rig 0.46 (format 5) as format 7, so sessions that were waiting
+/// or interrupted continue after an upgrade.
+///
+/// Rig accepts only its own format number, but the two differ only while a model turn is parked before
+/// its next step, which includes every call that waits for approval or was interrupted. Format 7
+/// records which calls the output limit cut off; format 5 did not know and treated none as cut off,
+/// so an empty list keeps its behavior. Any other format is left for Rig to refuse.
+fn upgrade_run_state(state: &mut serde_json::Value) {
+    if state["format"] != 5 || state["state"].get("ResolvingToolCalls").is_some() {
+        return;
+    }
+    if let Some(turn) = state
+        .pointer_mut("/state/AwaitingAdvance")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        turn.remove("has_tool_calls");
+        turn.insert("cut_off".into(), serde_json::json!([]));
+    }
+    state["format"] = serde_json::json!(7);
+}
+
 fn decode_agent_state(value: &str) -> Result<AgentCheckpoint> {
     let mut value: serde_json::Value = serde_json::from_str(value)?;
     let version = value.get("format_version").and_then(|value| value.as_u64());
@@ -358,11 +387,11 @@ fn decode_agent_state(value: &str) -> Result<AgentCheckpoint> {
         .as_object_mut()
         .ok_or_else(|| Error::Conflict("incompatible agent snapshot format".into()))?;
     // Parse once and move fields to avoid deep-cloning the full state; v1 still ignores `step` entirely.
-    let state = serde_json::from_value(
-        object
-            .remove("state")
-            .ok_or_else(|| Error::Conflict("agent snapshot is missing state".into()))?,
-    )?;
+    let mut state = object
+        .remove("state")
+        .ok_or_else(|| Error::Conflict("agent snapshot is missing state".into()))?;
+    upgrade_run_state(&mut state);
+    let state = serde_json::from_value(state)?;
     let step = if matches!(version, Some(2 | 3)) {
         serde_json::from_value(object.remove("step").unwrap_or_default())?
     } else {
@@ -1247,6 +1276,7 @@ impl AgentDefinition {
         let prepared = prepare_request(
             &spec,
             &Default::default(),
+            (*prompt).clone(),
             &history,
             tools,
             spec.output_tool_name.as_deref(),
@@ -1287,9 +1317,6 @@ impl AgentDefinition {
             }
             return Ok(response);
         }
-        let request = prepared
-            .clone()
-            .apply(CompletionRequest::new((*prompt).clone()));
         // Fallback models get the same request when the previous model failed before any of its
         // output was published, so no partial reply is ever duplicated.
         // The last model has nobody to hand over to, so its passing failures are waited out instead.
@@ -1300,7 +1327,8 @@ impl AgentDefinition {
             let emitted = std::sync::atomic::AtomicBool::new(false);
             let emitted = &emitted;
             let attempt: std::result::Result<_, ModelCallError> = async {
-                let stream = open_model_stream(model, request.clone(), strict_tools, cache_prompt)?;
+                let stream =
+                    open_model_stream(model, prepared.request.clone(), strict_tools, cache_prompt)?;
                 consume_model_stream_processed(
                     stream,
                     &prepared,
@@ -1661,7 +1689,7 @@ where
         }
     }
     let response = stream.finish().await?;
-    let mut turn = ModelTurn::from_response(&response, prepared);
+    let mut turn = ModelTurn::from_policy(&response, prepared.policy.clone());
     if let Some(pipeline) = pipeline {
         let fallback = pipeline.finish(&mut turn, &fragments)?;
         if !fragments.is_empty() {
@@ -2388,7 +2416,7 @@ impl crate::Runtime {
             state.guardrail = Some(GuardrailState::default());
         }
         sqlx::query("INSERT INTO agent_snapshots (node_instance_id,run_id,agent_id,agent_version,rig_version,snapshot,turn) VALUES (?,?,?,?,?,?,0)")
-            .bind(&node.id).bind(&run.id).bind(agent_id).bind(version).bind("0.46.0").bind(encode_agent_state(&state)?)
+            .bind(&node.id).bind(&run.id).bind(agent_id).bind(version).bind(RIG_VERSION).bind(encode_agent_state(&state)?)
             .execute(&mut *db).await?;
         Ok(())
     }
@@ -2710,7 +2738,7 @@ impl crate::Runtime {
             let has_output_step = verified_scope.has_output_step;
             let has_llm_response = verified_scope.has_llm_response;
             let has_tool_result = verified_scope.has_tool_result;
-            if row.get::<String, _>(0) != "0.46.0" {
+            if !reads_checkpoints_of(row.get(0)) {
                 return Err(Error::Conflict("incompatible Rig snapshot version".into()));
             }
             let mut state = decode_agent_state(row.get(1))?;
@@ -4861,7 +4889,7 @@ impl crate::Runtime {
         let row = sqlx::query("SELECT s.snapshot,s.rig_version,m.rig_call_id FROM agent_snapshots s JOIN agent_call_map m ON m.node_instance_id=s.node_instance_id AND m.turn=s.turn AND m.run_id=s.run_id WHERE s.run_id=? AND s.node_instance_id=? AND m.call_id=?")
             .bind(run_id).bind(node_id).bind(&approval.call_id).fetch_optional(&mut **tx).await?
             .ok_or_else(|| Error::Conflict("approval call is not in current agent checkpoint".into()))?;
-        if row.get::<String, _>(1) != "0.46.0" {
+        if !reads_checkpoints_of(row.get(1)) {
             return Err(Error::Conflict(
                 "incompatible agent checkpoint version".into(),
             ));
@@ -5061,7 +5089,7 @@ impl crate::Runtime {
                 .bind(&node_id).bind(&run.id)
                 .fetch_one(&self.inner.pool)
                 .await?;
-        if snapshot.get::<String, _>(0) != "0.46.0" {
+        if !reads_checkpoints_of(snapshot.get(0)) {
             return Err(Error::Conflict("incompatible Rig snapshot version".into()));
         }
         let mut state = decode_agent_state(snapshot.get(1))?;
@@ -5611,7 +5639,11 @@ mod tests {
             let mut framer = payload.framing.framer().unwrap();
             let mut frames = Vec::new();
             for byte in &self.bytes {
-                frames.extend(framer.push(std::slice::from_ref(byte)));
+                frames.extend(
+                    framer
+                        .push(std::slice::from_ref(byte))
+                        .map(|frame| frame.unwrap()),
+                );
             }
             frames.extend(framer.finish());
             rig_core::driver::Opening::ready(rig_core::driver::Opened::new(futures::stream::iter(
@@ -5635,13 +5667,14 @@ mod tests {
         let prepared = prepare_request(
             &RunSpec::new(),
             &Default::default(),
+            "hello",
             &[],
             vec![tool],
             None,
             None,
         )
         .unwrap();
-        let request = prepared.clone().apply(CompletionRequest::new("hello"));
+        let request = prepared.request.clone();
         (prepared, request)
     }
     fn anthropic_events() -> Vec<serde_json::Value> {
@@ -6037,6 +6070,28 @@ mod tests {
         );
         assert!(turn.choice.iter().any(|c| matches!(c, rig_core::message::AssistantContent::ToolCall(call) if call.function.arguments_value()==serde_json::json!({"x":1}))));
     }
+    #[test]
+    fn only_the_convertible_rig_run_format_is_upgraded() {
+        use serde_json::json;
+        // A state waiting on an invalid call is never saved, and other formats are unknown: both are
+        // left as they are, so Rig refuses them instead of reading them wrongly.
+        for untouched in [
+            json!({"format":5,"state":{"ResolvingToolCalls":{"has_tool_calls":true}}}),
+            json!({"format":4,"state":{"AwaitingAdvance":{"has_tool_calls":true}}}),
+            json!({"format":7,"state":{"AwaitingAdvance":{"cut_off":[1]}}}),
+            json!({"format":8,"state":"Failed"}),
+            json!(null),
+        ] {
+            let mut state = untouched.clone();
+            upgrade_run_state(&mut state);
+            assert_eq!(state, untouched);
+        }
+        let mut state = json!({"format":5,"state":"Failed"});
+        upgrade_run_state(&mut state);
+        assert_eq!(state, json!({"format":7,"state":"Failed"}));
+        assert!(reads_checkpoints_of("0.46.0") && reads_checkpoints_of(RIG_VERSION));
+        assert!(!reads_checkpoints_of("0.45.0"));
+    }
     #[tokio::test]
     async fn provider_finish_reason_preserves_stop_length_and_tool_calls() {
         use serde_json::json;
@@ -6417,6 +6472,7 @@ mod tests {
         let prepared = prepare_request(
             &spec,
             &Default::default(),
+            "hello",
             &[],
             vec![Arc::new(ToolDefinition::new(
                 rig_core::message::ToolName::new("add").unwrap(),
@@ -6427,7 +6483,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let request = prepared.clone().apply(CompletionRequest::new("hello"));
+        let request = prepared.request.clone();
         consume_model_stream(
             model.stream(request).unwrap(),
             &prepared,

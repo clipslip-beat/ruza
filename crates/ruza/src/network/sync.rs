@@ -170,7 +170,7 @@ fn compute_manifest_digest(files: &[BundleFile]) -> String {
         hasher.update(file.sha256.as_bytes());
         hasher.update(*b"\n");
     }
-    format!("{:x}", hasher.finalize())
+    crate::digest::hex(hasher.finalize())
 }
 
 fn reject_symlinks(root: &Path, relative: &Path) -> Result<()> {
@@ -233,7 +233,7 @@ pub fn pack_workspace_files(root: &Path, paths: &[String]) -> Result<WorkspaceBu
         let mut bytes = Vec::with_capacity(len);
         file.take(MAX_SYNC_FILE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let sha256 = crate::digest::sha256_hex(&bytes);
         files.push(BundleFile {
             path: norm,
             sha256,
@@ -285,7 +285,7 @@ pub fn apply_workspace_bundle(root: &Path, bundle: &WorkspaceBundle) -> Result<S
                 "sync bundle exceeds 8 MiB total limit".into(),
             ));
         }
-        let actual = format!("{:x}", Sha256::digest(&bytes));
+        let actual = crate::digest::sha256_hex(&bytes);
         if actual != entry.sha256 {
             return Err(Error::Conflict(format!(
                 "SHA-256 mismatch for synced file `{}`",

@@ -9,7 +9,6 @@ use super::compaction::{insert_job_thread, run_job_agent};
 use crate::{Error, Registry, Result, Run, RunStatus, Runtime, Thread, config::ModelRef};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection};
 
 /// Internal agent that writes titles; the shared prefix hides it from catalogs and direct runs.
@@ -59,8 +58,8 @@ impl ThreadTitleConfig {
     }
 
     fn version(&self) -> String {
-        let digest = Sha256::digest(serde_json::to_vec(self).expect("serializable configuration"));
-        format!("{digest:x}")[..16].to_owned()
+        let json = serde_json::to_vec(self).expect("serializable configuration");
+        crate::digest::sha256_hex(json)[..16].to_owned()
     }
 }
 

@@ -25,15 +25,11 @@ pub(crate) struct Inbound {
 }
 
 pub(crate) fn scope(peer: &str, key: &InvocationKey) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(
-            peer,
-            &key.caller,
-            &key.invocation_id
-        ))?)
-    ))
+    Ok(crate::digest::sha256_hex(serde_json::to_vec(&(
+        peer,
+        &key.caller,
+        &key.invocation_id,
+    ))?))
 }
 
 pub(crate) async fn inbound(

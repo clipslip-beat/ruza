@@ -5,7 +5,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection};
 
 pub(super) const CATEGORY: &str = "__ruza_semantic_note_v1";
@@ -79,8 +78,8 @@ impl SemanticObservationConfig {
         Ok(())
     }
     pub(crate) fn version(&self) -> String {
-        let digest = Sha256::digest(serde_json::to_vec(self).expect("serializable configuration"));
-        format!("{digest:x}")[..16].to_owned()
+        let json = serde_json::to_vec(self).expect("serializable configuration");
+        crate::digest::sha256_hex(json)[..16].to_owned()
     }
 }
 pub(crate) fn is_internal_agent(id: &str) -> bool {

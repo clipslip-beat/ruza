@@ -131,7 +131,10 @@ async fn one_runtime_matches_static_binding_and_legacy_snapshot_hash() {
     let frozen = snapshot(&path, &run.id).await;
     assert!(frozen.get("delegates").is_none());
     // The historical digest comes straight from the full snapshot bytes; empty capability fields must not change the old algorithm.
-    let legacy_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&frozen).unwrap()));
+    let legacy_hash: String = Sha256::digest(serde_json::to_vec(&frozen).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     assert_eq!(description.definition_hash, legacy_hash);
     runtime.shutdown(Duration::from_secs(5)).await.unwrap();
 }

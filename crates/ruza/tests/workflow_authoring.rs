@@ -477,7 +477,10 @@ where
         }
         let bytes = self.responses.lock().unwrap().remove(0);
         let mut framer = payload.framing.framer().unwrap();
-        let mut frames = framer.push(&bytes).collect::<Vec<_>>();
+        let mut frames = framer
+            .push(&bytes)
+            .map(|frame| frame.unwrap())
+            .collect::<Vec<_>>();
         frames.extend(framer.finish());
         rig_core::driver::Opening::ready(rig_core::driver::Opened::new(futures::stream::iter(
             frames.into_iter().map(Ok),

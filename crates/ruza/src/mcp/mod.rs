@@ -779,9 +779,8 @@ fn mcp_tool_error_message(result: &rmcp::model::CallToolResult) -> String {
 }
 
 fn fingerprint(identity: &str, tool: &rmcp::model::Tool, require_approval: bool) -> Result<String> {
-    use sha2::{Digest, Sha256};
     let input = serde_json::to_vec(&(identity, tool, require_approval))?;
-    Ok(format!("{:x}", Sha256::digest(input)))
+    Ok(crate::digest::sha256_hex(input))
 }
 
 #[cfg(test)]
@@ -1379,7 +1378,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(reply.structured_content, Some(json!("agent reply")));
+        // The handshake versions of the protocol allow only objects as structured content, so a plain
+        // string reaches the client as text.
+        assert_eq!(reply.is_error, Some(false));
+        assert_eq!(reply.content[0].as_text().unwrap().text, r#""agent reply""#);
+        assert_eq!(reply.structured_content, None);
         let timed_out = client
             .call_tool(
                 CallToolRequestParams::new("slow-flow")

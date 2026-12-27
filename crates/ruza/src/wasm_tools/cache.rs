@@ -78,7 +78,7 @@ impl WasmAotCache {
         hasher.update(std::env::consts::OS.as_bytes());
         hasher.update([0]);
         hasher.update(wasm_bytes);
-        let key = format!("{:x}", hasher.finalize());
+        let key = crate::digest::hex(hasher.finalize());
         self.dir.join(format!("{kind}-{key}.cwasm"))
     }
 

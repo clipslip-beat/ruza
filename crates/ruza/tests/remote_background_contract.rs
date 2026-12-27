@@ -46,10 +46,13 @@ fn binding() -> DelegateBinding {
     }
 }
 fn carrier(binding: &DelegateBinding) -> DefinitionRef {
-    let digest = Sha256::digest(serde_json::to_vec(&("launch", "1", binding)).unwrap());
+    let digest: String = Sha256::digest(serde_json::to_vec(&("launch", "1", binding)).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     DefinitionRef {
         kind: DefinitionKind::Workflow,
-        id: format!("__ruza_background_agent_{digest:x}"),
+        id: format!("__ruza_background_agent_{digest}"),
         version: "1".into(),
     }
 }

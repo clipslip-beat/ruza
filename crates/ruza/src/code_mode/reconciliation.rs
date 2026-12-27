@@ -3,7 +3,6 @@ use crate::runtime::{decode, encode, now};
 use crate::{Error, Resolution, Result, Runtime};
 #[cfg(any(feature = "code-mode", test))]
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use sqlx::{Row, Sqlite, Transaction};
 
 fn fingerprint(resolution: &Resolution) -> Result<String> {
@@ -13,7 +12,7 @@ fn fingerprint(resolution: &Resolution) -> Result<String> {
     if payload.len() > super::MAX_RESULT_BYTES + 16 * 1024 {
         return Err(Error::Invalid("script resolution exceeds limit".into()));
     }
-    Ok(format!("{:x}", Sha256::digest(payload)))
+    Ok(crate::digest::sha256_hex(payload))
 }
 
 impl Runtime {
