@@ -31,7 +31,7 @@ chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10.4"
 croner = "5.0.1"
 # Schemas never resolve remote or file references.
-jsonschema = { version = "0.33", default-features = false }
+jsonschema = { version = "0.65", default-features = false }
 schemars = "1.2.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
