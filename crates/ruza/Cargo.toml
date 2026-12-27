@@ -45,7 +45,7 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 uuid = { version = "1", features = ["v4", "v7"] }
 tracing = "0.1"
 rig-core = { version = "0.46.0", features = ["reqwest"] }
-rig-agent = "0.46.0"
+rig-agent = "0.47.2"
 tiktoken-rs = "0.12.1"
 regex = "1.13.1"
 unicode-normalization = "0.1.26"
