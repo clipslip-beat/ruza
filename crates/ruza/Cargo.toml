@@ -19,7 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 iroh = { version = "1.4.1", default-features = false, features = ["tls-ring"], optional = true }
 pulldown-cmark = "0.13.6"
-html2text = "0.17.4"
+html2text = "0.17.5"
 opentelemetry = { version = "0.33.1", optional = true }
 opentelemetry_sdk = { version = "0.33.1", optional = true, features = ["trace"] }
 opentelemetry-otlp = { version = "0.33.1", optional = true, default-features = false, features = ["trace", "http-proto", "reqwest-client", "reqwest-rustls"] }
