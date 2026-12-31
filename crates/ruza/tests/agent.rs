@@ -66,6 +66,7 @@ fn registry(first: Arc<AtomicUsize>, second: Arc<AtomicUsize>) -> Registry {
             tool_result_processors: vec![],
             llm_response_processors: vec![],
             context_budget: None,
+            response_cache: None,
             fallback_models: Vec::new(),
             tool_search: None,
         })
@@ -191,6 +192,7 @@ async fn duplicate_call_ids_in_one_turn_are_rejected_before_effects() {
             tool_result_processors: vec![],
             llm_response_processors: vec![],
             context_budget: None,
+            response_cache: None,
             fallback_models: Vec::new(),
             tool_search: None,
         })
@@ -271,6 +273,7 @@ async fn a_call_to_an_unlisted_tool_never_runs_and_the_model_can_go_on() {
             tool_result_processors: vec![],
             llm_response_processors: vec![],
             context_budget: None,
+            response_cache: None,
             fallback_models: Vec::new(),
             tool_search: None,
         })

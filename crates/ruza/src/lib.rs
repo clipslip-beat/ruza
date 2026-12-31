@@ -24,6 +24,7 @@
 //! | WebAssembly plugin tools | `wasm_tools` (feature `wasm`) |
 //! | Run traces | [`observability`] (OpenTelemetry export with feature `otel`) |
 //! | Token usage and cost | [`Runtime::get_run_usage`] |
+//! | Reuse of replies to identical requests | [`ResponseCache`] |
 //!
 //! The repository README has a guide to each capability, and the crate's `examples/` directory has an
 //! offline, runnable example for most of them.
@@ -94,6 +95,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 mod agent;
 pub use agent::input_review::InputModeration;
+pub use agent::response_cache::ResponseCache;
 pub use agent::selection::AgentSelection;
 pub mod code_mode;
 pub mod config;

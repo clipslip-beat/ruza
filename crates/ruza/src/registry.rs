@@ -1371,6 +1371,9 @@ impl Registry {
         if let Some(budget) = &agent.context_budget {
             budget.validate()?;
         }
+        if let Some(cache) = &agent.response_cache {
+            cache.validate()?;
+        }
         self.validate_agent_processors(
             &agent.input_processors,
             &agent.output_processors,

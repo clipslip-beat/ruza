@@ -2444,8 +2444,9 @@ impl App {
                 self.usage.cached += usage["cached_input_tokens"].as_u64().unwrap_or(0);
                 let cost = &usage["cost"];
                 self.usage.cost += cost["total"].as_f64().unwrap_or(0.0);
-                self.usage.unpriced |=
-                    cost["total"].is_null() || cost["incomplete"].as_bool() == Some(true);
+                // A reply reused from the response cache used nothing, so there is no price to miss.
+                self.usage.unpriced |= payload["cached"] != true
+                    && (cost["total"].is_null() || cost["incomplete"].as_bool() == Some(true));
                 if payload["finish_reason"] == "length" {
                     self.transcript.push(Entry::Notice(CUT_OFF.into()));
                 }

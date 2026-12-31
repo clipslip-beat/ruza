@@ -21,6 +21,10 @@ pub struct UsageTotals {
     /// Model calls started, including failed ones and one still in progress. A call that was
     /// retried or handed to a fallback model counts once.
     pub calls: u64,
+    /// Replies reused from the [response cache](crate::ResponseCache) instead of calling a model;
+    /// they are not part of `calls` and used no tokens.
+    #[serde(default)]
+    pub cached_calls: u64,
     /// Calls without a reported input or output token count.
     pub unreported_calls: u64,
     /// All input tokens, cached ones included.
@@ -52,6 +56,7 @@ impl UsageTotals {
         let partly_priced = cost.and_then(|cost| cost.get("incomplete")?.as_bool()) == Some(true);
         self.add(&Self {
             calls: 1,
+            cached_calls: 0,
             unreported_calls: u64::from(input.is_none() || output.is_none()),
             input_tokens: input.unwrap_or(0),
             cached_input_tokens: count("cached_input_tokens").unwrap_or(0),
@@ -66,6 +71,7 @@ impl UsageTotals {
     fn add(&mut self, other: &Self) {
         for (sum, value) in [
             (&mut self.calls, other.calls),
+            (&mut self.cached_calls, other.cached_calls),
             (&mut self.unreported_calls, other.unreported_calls),
             (&mut self.input_tokens, other.input_tokens),
             (&mut self.cached_input_tokens, other.cached_input_tokens),
@@ -221,14 +227,14 @@ async fn model_calls(
     .bind(EventKind::StepFinish.as_str())
     .fetch_all(db)
     .await?;
-    let mut calls: Vec<(Option<String>, Option<Value>)> = Vec::new();
+    let mut calls: Vec<(Option<String>, Option<Value>, bool)> = Vec::new();
     let mut attempts: HashMap<String, usize> = HashMap::new();
     for row in rows {
         let mut event: Event = decode(row.get(0))?;
         let attempt = event.payload["attempt_id"].as_str().map(str::to_owned);
         let known = attempt.as_ref().and_then(|id| attempts.get(id)).copied();
         let index = known.unwrap_or_else(|| {
-            calls.push((None, None));
+            calls.push((None, None, false));
             if let Some(id) = attempt {
                 attempts.insert(id, calls.len() - 1);
             }
@@ -239,13 +245,18 @@ async fn model_calls(
         }
         if event.kind() == Some(EventKind::StepFinish) {
             calls[index].1 = Some(event.payload["usage"].take());
+            calls[index].2 = event.payload["cached"] == true;
         }
     }
     Ok(calls
         .into_iter()
-        .map(|(model, usage)| {
+        .map(|(model, usage, cached)| {
             let mut totals = UsageTotals::default();
-            totals.record(usage.as_ref());
+            if cached {
+                totals.cached_calls = 1;
+            } else {
+                totals.record(usage.as_ref());
+            }
             (model, totals)
         })
         .collect())

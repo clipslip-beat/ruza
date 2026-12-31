@@ -17,6 +17,7 @@ mod delegation;
 mod guardrail;
 pub(crate) mod input_review;
 mod memory;
+pub(crate) mod response_cache;
 pub(crate) mod selection;
 pub(crate) use delegation::CallKind;
 use delegation::delegate_input_schema;
@@ -965,6 +966,8 @@ pub struct AgentDefinition {
     pub llm_response_processors: Vec<crate::processors::ProcessorRef>,
     /// Token budget for each model request; see [`crate::ContextBudget`].
     pub context_budget: Option<crate::ContextBudget>,
+    /// Reuse of replies to identical requests; see [`crate::ResponseCache`].
+    pub response_cache: Option<crate::ResponseCache>,
     /// Models tried in order when the model before them fails before publishing any output,
     /// for example on rate limits, timeouts or provider outages.
     pub fallback_models: Vec<AgentModel>,
@@ -983,6 +986,47 @@ struct StreamSink<'a> {
     has_output_step: bool,
     has_llm_response: bool,
     has_strict_tools: bool,
+}
+
+impl StreamSink<'_> {
+    async fn persist(&self, text: &str) -> Result<()> {
+        self.runtime
+            .persist_model_delta(
+                self.run_id,
+                self.node_id,
+                self.attempt_id,
+                self.message_id,
+                text,
+            )
+            .await
+    }
+}
+
+struct ModelReply {
+    turn: ModelTurn,
+    /// The [`AgentModel::label`] of the model that gave it.
+    model: String,
+    /// It was given earlier and reused, so this call used no tokens.
+    cached: bool,
+}
+
+impl ModelReply {
+    fn new(turn: ModelTurn, model: &AgentModel) -> Self {
+        Self {
+            turn,
+            model: model.label(),
+            cached: false,
+        }
+    }
+}
+
+/// The `usage` of a `step-finish` event: what the provider reported, or `null` for a reused reply.
+fn step_usage(usage: &rig_core::completion::Usage, cached: bool) -> Result<serde_json::Value> {
+    Ok(if cached {
+        serde_json::Value::Null
+    } else {
+        serde_json::to_value(usage)?
+    })
 }
 
 struct StreamTextPipeline<'a> {
@@ -1082,6 +1126,7 @@ impl AgentDefinition {
             tool_result_processors: Vec::new(),
             llm_response_processors: Vec::new(),
             context_budget: None,
+            response_cache: None,
             fallback_models: Vec::new(),
             tool_search: None,
         }
@@ -1171,6 +1216,18 @@ impl AgentDefinition {
         self
     }
 
+    /// Reuses the model's reply when a request is identical to one that led to a successful run:
+    /// the same model, instructions, messages, documents, and tools.
+    ///
+    /// Off unless set. Good for repeated one-off questions, reruns, and tests; ongoing conversations
+    /// rarely repeat a request. Reused calls cost nothing, count in
+    /// [`UsageTotals::cached_calls`](crate::UsageTotals::cached_calls), and still take one model
+    /// dispatch of a budget. Tools the reply calls run again, with their approvals.
+    pub fn with_response_cache(mut self, cache: crate::ResponseCache) -> Self {
+        self.response_cache = Some(cache);
+        self
+    }
+
     pub fn with_max_concurrent_tools(mut self, max_concurrent_tools: usize) -> Self {
         self.max_concurrent_tools = max_concurrent_tools;
         self
@@ -1227,7 +1284,6 @@ impl AgentDefinition {
         }
     }
 
-    /// Returns the reply and the [`AgentModel::label`] of the model that gave it.
     async fn stream_model(
         &self,
         prompt: Arc<Message>,
@@ -1236,7 +1292,8 @@ impl AgentDefinition {
         turn: usize,
         effective: Option<EffectiveAgentRequest>,
         sink: StreamSink<'_>,
-    ) -> Result<(ModelTurn, String)> {
+    ) -> Result<ModelReply> {
+        let sink = &sink;
         // The caller drops this call at the step timeout; a retry that cannot start by then is not worth waiting for.
         // `None` when the timeout is too long to represent.
         let deadline = tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(
@@ -1262,7 +1319,7 @@ impl AgentDefinition {
         #[cfg(test)]
         if let AgentModel::TestControlled { gate, turn } = &self.model {
             gate.notified().await;
-            return Ok(((**turn).clone(), self.model.label()));
+            return Ok(ModelReply::new((**turn).clone(), &self.model));
         }
         let mut spec = RunSpec::new();
         spec.preamble = Some(instructions);
@@ -1333,7 +1390,40 @@ impl AgentDefinition {
             if let Some(pipeline) = &stream_pipeline {
                 pipeline.finish(&mut response, &Default::default())?;
             }
-            return Ok((response, self.model.label()));
+            return Ok(ModelReply::new(response, &self.model));
+        }
+        let suppress_output =
+            sink.has_final_output || sink.has_output_step || sink.has_llm_response;
+        let slot = match &self.response_cache {
+            Some(cache) => Some(
+                cache
+                    .slot(
+                        sink.runtime,
+                        sink.run_id,
+                        sink.node_id,
+                        &self.model,
+                        strict_tools,
+                        &prepared.request,
+                    )
+                    .await?,
+            ),
+            None => None,
+        };
+        if let Some(slot) = &slot
+            && let Some(mut turn) = slot.load(&prepared.policy).await?
+        {
+            if let Some(pipeline) = &stream_pipeline {
+                pipeline.finish(&mut turn, &Default::default())?;
+            }
+            if !suppress_output {
+                for text in guardrail::text_batches(&guardrail::project(&turn)?.text) {
+                    sink.persist(text).await?;
+                }
+            }
+            return Ok(ModelReply {
+                cached: true,
+                ..ModelReply::new(turn, &self.model)
+            });
         }
         // Fallback models get the same request when the previous model failed before any of its
         // output was published, so no partial reply is ever duplicated.
@@ -1350,26 +1440,21 @@ impl AgentDefinition {
                 consume_model_stream_processed(
                     stream,
                     &prepared,
-                    sink.has_final_output || sink.has_output_step || sink.has_llm_response,
+                    suppress_output,
                     stream_pipeline.as_ref(),
+                    // Only the configured model's own reply is kept: a fallback's should not
+                    // outlive the outage that called for it.
+                    slot.as_ref().filter(|_| fallbacks == 0),
                     |text| async move {
                         emitted.store(true, std::sync::atomic::Ordering::Relaxed);
-                        sink.runtime
-                            .persist_model_delta(
-                                sink.run_id,
-                                sink.node_id,
-                                sink.attempt_id,
-                                sink.message_id,
-                                &text,
-                            )
-                            .await
+                        sink.persist(&text).await
                     },
                 )
                 .await
             }
             .await;
             let ModelCallError { error, retry } = match attempt {
-                Ok(turn) => return Ok((turn, model.label())),
+                Ok(turn) => return Ok(ModelReply::new(turn, model)),
                 Err(failure) => failure,
             };
             if !matches!(error, Error::Provider { .. })
@@ -1627,7 +1712,7 @@ where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    consume_model_stream_processed(stream, prepared, suppress_output, None, emit)
+    consume_model_stream_processed(stream, prepared, suppress_output, None, None, emit)
         .await
         .map_err(|failure| failure.error)
 }
@@ -1637,6 +1722,7 @@ async fn consume_model_stream_processed<F, Fut>(
     prepared: &rig_agent::run::PreparedRequest,
     suppress_output: bool,
     pipeline: Option<&StreamTextPipeline<'_>>,
+    slot: Option<&response_cache::Slot<'_>>,
     mut emit: F,
 ) -> std::result::Result<ModelTurn, ModelCallError>
 where
@@ -1709,6 +1795,11 @@ where
     }
     let response = stream.finish().await?;
     let mut turn = ModelTurn::from_policy(&response, prepared.policy.clone());
+    if let Some(slot) = slot
+        && let Err(error) = slot.store(&turn).await
+    {
+        tracing::warn!(error = %error, "model reply could not be cached");
+    }
     if let Some(pipeline) = pipeline {
         let fallback = pipeline.finish(&mut turn, &fragments)?;
         if !fragments.is_empty() {
@@ -1858,6 +1949,9 @@ impl crate::Registry {
         }
         if let Some(budget) = &agent.context_budget {
             snapshot["context_budget"] = serde_json::to_value(budget)?;
+        }
+        if let Some(cache) = &agent.response_cache {
+            snapshot["response_cache"] = serde_json::to_value(cache)?;
         }
         if !agent.fallback_models.is_empty() {
             snapshot["fallback_models"] = serde_json::Value::Array(
@@ -3264,7 +3358,11 @@ impl crate::Runtime {
                         other => other,
                     };
                     // Preserve the claim until scope cleanup atomically persists the failure.
-                    let (mut response, answered_by) = response?;
+                    let ModelReply {
+                        turn: mut response,
+                        model: answered_by,
+                        cached,
+                    } = response?;
                     if has_llm_response {
                         let llm_result = async {
                             let request_row = sqlx::query("SELECT request FROM runs WHERE id=?")
@@ -3334,6 +3432,7 @@ impl crate::Runtime {
                             request_number,
                             candidate: response,
                             model: Some(answered_by),
+                            cached,
                             next_processor: 0,
                             revision: 0,
                         };
@@ -3380,7 +3479,7 @@ impl crate::Runtime {
                     } else {
                         None
                     };
-                    let usage = serde_json::to_value(response.usage)?;
+                    let usage = step_usage(&response.usage, cached)?;
                     let finish_reason = public_finish_reason(response.finish_reason.as_ref());
                     let refused_calls = match accept_turn(&mut state, response) {
                         Ok(refused) => refused,
@@ -3422,16 +3521,18 @@ impl crate::Runtime {
                             .await?;
                         }
                     }
-                    let reported_tokens = usage
-                        .get("total_tokens")
-                        .and_then(serde_json::Value::as_u64);
+                    let reported_tokens = if cached {
+                        Some(0)
+                    } else {
+                        usage["total_tokens"].as_u64()
+                    };
                     self.reserve_budget_in_tx(&mut tx, &run.id, 0, 0, 0, reported_tokens)
                         .await?;
                     Self::save(
                         &mut tx,
                         &mut run,
                         crate::EventKind::StepFinish,
-                        json!({"turn":turn,"attempt_id":attempt_id,"message_id":message_id,"model":answered_by,"usage":usage,"finish_reason":finish_reason,"node_instance_id":node_id}),
+                        json!({"turn":turn,"attempt_id":attempt_id,"message_id":message_id,"model":answered_by,"usage":usage,"cached":cached,"finish_reason":finish_reason,"node_instance_id":node_id}),
                     )
                     .await?;
                     for refused in refused_calls {
@@ -5736,6 +5837,7 @@ mod tests {
                 tool_result_processors: vec![],
                 llm_response_processors: vec![],
                 context_budget: None,
+                response_cache: None,
                 fallback_models: Vec::new(),
                 tool_search: None,
             };
@@ -7727,6 +7829,7 @@ mod tests {
             tool_result_processors: vec![],
             llm_response_processors: vec![],
             context_budget: None,
+            response_cache: None,
         };
         let draft = runtime
             .save_agent_draft("published", 0, config.clone())

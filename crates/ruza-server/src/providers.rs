@@ -569,6 +569,7 @@ impl ProviderStore {
                     tool_result_processors: vec![],
                     llm_response_processors: vec![],
                     context_budget: None,
+                    response_cache: None,
                 });
             config.model_ref = reference;
             config.model_settings.max_output_tokens = stored.max_output_tokens;
@@ -1109,6 +1110,7 @@ mod tests {
             llm_response_processors: vec![],
             delegates: vec![],
             context_budget: None,
+            response_cache: None,
         };
         store.config.models[0].activation_intent = Some(ActivationIntent {
             expected_revision: 0,
@@ -1213,6 +1215,7 @@ mod tests {
                 tool_result_processors: vec![],
                 llm_response_processors: vec![],
                 context_budget: None,
+                response_cache: None,
                 fallback_models: Vec::new(),
                 tool_search: None,
             })

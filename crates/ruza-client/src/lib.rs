@@ -2168,6 +2168,9 @@ pub struct SpanRecord {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageTotals {
     pub calls: u64,
+    /// Replies reused from the response cache; not part of `calls`.
+    #[serde(default)]
+    pub cached_calls: u64,
     pub unreported_calls: u64,
     /// All input tokens, cached ones included.
     pub input_tokens: u64,

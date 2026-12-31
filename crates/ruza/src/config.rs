@@ -49,6 +49,9 @@ pub struct AgentConfig {
     /// Token budget for each model request; older tool output is elided to stay within it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_budget: Option<crate::ContextBudget>,
+    /// Reuse of model replies to identical requests; off when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_cache: Option<crate::ResponseCache>,
 }
 
 impl<'de> Deserialize<'de> for AgentConfig {
@@ -90,6 +93,8 @@ impl<'de> Deserialize<'de> for AgentConfig {
             llm_response_processors: Vec<crate::processors::ProcessorRef>,
             #[serde(default)]
             context_budget: Option<crate::ContextBudget>,
+            #[serde(default)]
+            response_cache: Option<crate::ResponseCache>,
         }
         let mut value = Value::deserialize(deserializer)?;
         let object = value
@@ -143,6 +148,7 @@ impl<'de> Deserialize<'de> for AgentConfig {
             tool_result_processors: fields.tool_result_processors,
             llm_response_processors: fields.llm_response_processors,
             context_budget: fields.context_budget,
+            response_cache: fields.response_cache,
         })
     }
 }
@@ -221,6 +227,9 @@ impl AgentConfig {
         self.model_settings.validate()?;
         if let Some(budget) = &self.context_budget {
             budget.validate()?;
+        }
+        if let Some(cache) = &self.response_cache {
+            cache.validate()?;
         }
         let mut ids = HashSet::new();
         for reference in &self.tool_refs {
@@ -541,6 +550,9 @@ impl Runtime {
         if let Some(budget) = &agent.context_budget {
             snapshot["context_budget"] = serde_json::to_value(budget)?;
         }
+        if let Some(cache) = &agent.response_cache {
+            snapshot["response_cache"] = serde_json::to_value(cache)?;
+        }
         Ok(snapshot)
     }
 
@@ -619,6 +631,7 @@ impl Runtime {
             tool_result_processors: config.tool_result_processors.clone(),
             llm_response_processors: config.llm_response_processors.clone(),
             context_budget: config.context_budget,
+            response_cache: config.response_cache,
             fallback_models: Vec::new(),
             tool_search: None,
         })
@@ -680,6 +693,7 @@ mod tests {
             tool_result_processors: Vec::new(),
             llm_response_processors: Vec::new(),
             context_budget: None,
+            response_cache: None,
         }
     }
 

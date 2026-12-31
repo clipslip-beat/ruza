@@ -171,6 +171,7 @@ runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into
 | `with_input_processors`、`with_output_processors`、`with_tool_result_processors`、`with_llm_response_processors` | 在各阶段改写或拦截内容 |
 | `with_max_processor_retries` | 带审查反馈重试当前回合（[`agent_review`](crates/ruza/examples/agent_review.rs)） |
 | `with_context_budget` | 将每次模型请求控制在 token 预算内（[上下文管理](#上下文管理)） |
+| `with_response_cache` | 在设定时间内复用曾促成成功运行的相同请求回复：不消耗 token，但工具与审查仍照常运行。按线程资源（通常是某个用户）相互隔离，除非使用 `ResponseCache::shared` |
 | `with_fallback_models` | 当调用在发布任何输出前失败时，按顺序尝试的模型列表 |
 | `with_tool_search` | 仅向模型暴露常驻工具与 `search_tools`；搜索返回的工具从下一步起即可调用 |
 | `with_delegates` | 允许 Agent 将任务委派给子 Agent（`Registry::local_delegate_binding`，或通过 iroh 委派给远程节点） |

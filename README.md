@@ -220,6 +220,7 @@ runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into
 | `with_input_processors`, `with_output_processors`, `with_tool_result_processors`, `with_llm_response_processors` | Rewrite or block content at each stage |
 | `with_max_processor_retries` | Retry a turn with reviewer feedback ([`agent_review`](https://github.com/clipslip-beat/ruza/blob/main/crates/ruza/examples/agent_review.rs)) |
 | `with_context_budget` | Keep each model request within a token budget ([Context management](#context-management)) |
+| `with_response_cache` | Reuse the reply to an identical request that led to a successful run, for a set time: no tokens, but tools and reviews run as usual. Kept apart per thread resource (often a user) unless `ResponseCache::shared` |
 | `with_fallback_models` | Models tried in order when a call fails before any output is published |
 | `with_tool_search` | Advertise only always-on tools and `search_tools`; tools a search returns become callable from the next step |
 | `with_delegates` | Let the agent hand tasks to child agents (`Registry::local_delegate_binding`, or remote over iroh) |

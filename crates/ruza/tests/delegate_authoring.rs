@@ -55,6 +55,7 @@ fn config(binding: DelegateBinding) -> AgentConfig {
         tool_result_processors: vec![],
         llm_response_processors: vec![],
         context_budget: None,
+        response_cache: None,
     }
 }
 

@@ -1,5 +1,6 @@
 //! Version 23 stores embeddings as binary instead of JSON text; upgrading backs up the database
-//! first, and what was indexed before is found as before, without calling the embedding model.
+//! first, and what was indexed before is found as before, without calling the embedding model. It
+//! also adds the table of the response cache.
 
 #[path = "support/workspace.rs"]
 mod workspace_support;
@@ -77,6 +78,7 @@ async fn upgrade_converts_stored_embeddings_and_searches_as_before() {
         "UPDATE retrieval_chunks SET embedding='[0.8,0.6]' WHERE source_id='cats'",
         "UPDATE retrieval_chunks SET embedding='[0.0,1.0]' WHERE source_id='dogs'",
         "INSERT INTO message_embeddings VALUES('message','test/axes','1','[0.1,-2.5e-1]')",
+        "DROP TABLE model_replies",
         "PRAGMA user_version=22",
     ] {
         sqlx::query(sql).execute(&old).await.unwrap();
@@ -105,6 +107,11 @@ async fn upgrade_converts_stored_embeddings_and_searches_as_before() {
         .await
         .unwrap();
     assert_eq!(version, 23);
+    let replies: i64 = sqlx::query_scalar("SELECT count(*) FROM model_replies")
+        .fetch_one(&upgraded)
+        .await
+        .unwrap();
+    assert_eq!(replies, 0);
     upgraded.close().await;
 
     let backups: Vec<_> = std::fs::read_dir(dir.path())

@@ -40,6 +40,9 @@ pub(super) struct ReviewState {
     /// The model that answered; absent in checkpoints written before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The candidate was reused from the response cache.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
     pub next_processor: usize,
     pub revision: u64,
 }
@@ -214,7 +217,7 @@ impl crate::Runtime {
             }
             Self::save(tx, run, crate::EventKind::StepFinish,
                 json!({"turn":review.turn,"attempt_id":review.attempt_id,"message_id":review.message_id,
-                    "model":review.model,"usage":review.candidate.usage,"finish_reason":super::public_finish_reason(review.candidate.finish_reason.as_ref()),
+                    "model":review.model,"usage":super::step_usage(&review.candidate.usage, review.cached)?,"cached":review.cached,"finish_reason":super::public_finish_reason(review.candidate.finish_reason.as_ref()),
                     "node_instance_id":node_id,"decision":"stopped","request_number":review.request_number,
                     "retry_count":retry_count})).await?;
         }
@@ -261,7 +264,7 @@ impl crate::Runtime {
             .await?;
         Self::save(&mut tx, run, crate::EventKind::StepFinish,
             json!({"turn":review.turn,"attempt_id":review.attempt_id,"message_id":review.message_id,
-                "model":review.model,"usage":review.candidate.usage,"finish_reason":super::public_finish_reason(review.candidate.finish_reason.as_ref()),
+                "model":review.model,"usage":super::step_usage(&review.candidate.usage, review.cached)?,"cached":review.cached,"finish_reason":super::public_finish_reason(review.candidate.finish_reason.as_ref()),
                 "node_instance_id":node_id,"decision":"terminated","request_number":review.request_number,
                 "retry_count":checkpoint.guardrail.as_ref().map_or(0, |state| state.retry_count)})).await?;
         Self::record_guardrail_stop_in_tx(&mut tx, run, &reference.id, true).await?;
@@ -606,7 +609,7 @@ impl crate::Runtime {
             }
             Self::save(&mut tx, &mut run, crate::EventKind::StepFinish,
                 json!({"turn":review.turn,"attempt_id":review.attempt_id,"message_id":review.message_id,
-                    "model":review.model,"usage":review.candidate.usage,"finish_reason":super::public_finish_reason(review.candidate.finish_reason.as_ref()),
+                    "model":review.model,"usage":super::step_usage(&review.candidate.usage, review.cached)?,"cached":review.cached,"finish_reason":super::public_finish_reason(review.candidate.finish_reason.as_ref()),
                     "node_instance_id":node_id,"decision":phase,"request_number":review.request_number,"retry_count":retry_count})).await?;
             for refused in refused_calls {
                 Self::save(
@@ -899,6 +902,7 @@ mod tests {
                     request_number: 1,
                     candidate,
                     model: Some("test/model".into()),
+                    cached: false,
                     next_processor: 1,
                     revision: 7,
                 })),

@@ -102,6 +102,7 @@ fn config(version: &str) -> AgentConfig {
         tool_result_processors: vec![],
         llm_response_processors: vec![],
         context_budget: None,
+        response_cache: None,
     }
 }
 async fn until(runtime: &Runtime, id: &ruza::RunId, wanted: RunStatus) -> ruza::Run {

@@ -119,6 +119,7 @@ fn agent_registry(dir: &Path, mode: &str) -> Registry {
             tool_result_processors: vec![],
             llm_response_processors: vec![],
             context_budget: None,
+            response_cache: None,
             fallback_models: Vec::new(),
             tool_search: None,
         })
@@ -727,6 +728,7 @@ fn multi_agent_registry(dir: &Path, mode: &str) -> Registry {
                 tool_result_processors: vec![],
                 llm_response_processors: vec![],
                 context_budget: None,
+                response_cache: None,
                 fallback_models: Vec::new(),
                 tool_search: None,
             })

@@ -167,6 +167,7 @@ async fn scripted_agent_runs_through_http_and_waits_for_approval() {
             tool_result_processors: vec![],
             llm_response_processors: vec![],
             context_budget: None,
+            response_cache: None,
             fallback_models: Vec::new(),
             tool_search: None,
         })

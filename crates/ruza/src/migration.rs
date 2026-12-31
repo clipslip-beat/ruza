@@ -332,6 +332,7 @@ pub(crate) async fn migrate(
             }
             migrate_v23(pool).await?;
         }
+        validate_v23(pool).await?;
         return Ok(());
     }
     if version != 0 {
@@ -852,7 +853,8 @@ pub(crate) async fn migrate(
     validate_v21(pool).await?;
     migrate_v22(pool).await?;
     validate_v22(pool).await?;
-    migrate_v23(pool).await
+    migrate_v23(pool).await?;
+    validate_v23(pool).await
 }
 
 async fn migrate_v3(pool: &SqlitePool) -> Result<()> {
@@ -1958,19 +1960,24 @@ async fn migrate_v22(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-async fn validate_v22(pool: &SqlitePool) -> Result<()> {
+/// Whether the database has the table `name` exactly as `ddl` creates it.
+async fn has_table(pool: &SqlitePool, name: &str, ddl: &str) -> Result<bool> {
     let normalize = |sql: &str| {
         sql.chars()
             .filter(|character| !character.is_whitespace())
             .flat_map(char::to_lowercase)
             .collect::<String>()
     };
-    let actual: Option<String> = sqlx::query_scalar(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='thread_jobs'",
-    )
-    .fetch_optional(pool)
-    .await?;
-    if actual.is_none_or(|sql| normalize(&sql) != normalize(THREAD_JOBS_V22_DDL[0])) {
+    let actual: Option<String> =
+        sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
+    Ok(actual.is_some_and(|sql| normalize(&sql) == normalize(ddl)))
+}
+
+async fn validate_v22(pool: &SqlitePool) -> Result<()> {
+    if !has_table(pool, "thread_jobs", THREAD_JOBS_V22_DDL[0]).await? {
         return Err(Error::Conflict(
             "database v22 thread job structure is incomplete, cannot recover safely".into(),
         ));
@@ -1978,9 +1985,23 @@ async fn validate_v22(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+async fn validate_v23(pool: &SqlitePool) -> Result<()> {
+    let ddl = crate::agent::response_cache::RESPONSE_CACHE_V23_DDL[0];
+    if !has_table(pool, "model_replies", ddl).await? {
+        return Err(Error::Conflict(
+            "database v23 response cache structure is incomplete, cannot recover safely".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Embeddings were JSON text; they are now the 32-bit floats that the vector extension works with.
+/// Also adds the response cache.
 async fn migrate_v23(pool: &SqlitePool) -> Result<()> {
     let mut tx = pool.begin_with(crate::runtime::BEGIN_WRITE).await?;
+    for ddl in crate::agent::response_cache::RESPONSE_CACHE_V23_DDL {
+        sqlx::query(ddl).execute(&mut *tx).await?;
+    }
     for sql in [
         "UPDATE message_embeddings SET embedding=vec_f32(embedding) WHERE typeof(embedding)='text'",
         "UPDATE retrieval_chunks SET embedding=vec_f32(embedding) WHERE typeof(embedding)='text'",
