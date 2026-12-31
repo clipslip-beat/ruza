@@ -145,7 +145,8 @@ pub use memory::{MemoryUpdateInput, MemoryUpdateOutput, WorkingMemoryTarget};
 pub use notify::RunWatch;
 pub use options::{BudgetSpec, ModelSettings, ModelTimeoutSettings, StructuredOutput};
 pub use processors::{
-    OutputStepContext, OutputStepDecision, OutputStepResponse, OutputStepToolCall,
+    InputReviewDecision, OutputStepContext, OutputStepDecision, OutputStepResponse,
+    OutputStepToolCall,
 };
 pub use registry::{Catalog, CatalogDefinition, Registry, ToolContext, ToolDefinition};
 pub use runtime::{BudgetUsage, MAX_AGENT_INPUT_BYTES, Runtime};

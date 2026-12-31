@@ -904,6 +904,7 @@ mod tests {
                 })),
             }),
             context: None,
+            unreviewed_input: None,
         }
     }
 

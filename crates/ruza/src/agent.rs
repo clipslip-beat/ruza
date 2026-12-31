@@ -289,6 +289,9 @@ struct AgentCheckpoint {
     guardrail: Option<GuardrailState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context: Option<crate::context::ContextState>,
+    /// The run's input while its reviewers have not accepted it yet; no model is called before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unreviewed_input: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -313,6 +316,7 @@ impl From<AgentRun> for AgentCheckpoint {
             step: None,
             guardrail: None,
             context: None,
+            unreviewed_input: None,
         }
     }
 }
@@ -340,6 +344,8 @@ fn encode_agent_state(checkpoint: &AgentCheckpoint) -> Result<String> {
         guardrail: &'a Option<GuardrailState>,
         #[serde(skip_serializing_if = "Option::is_none")]
         context: &'a Option<crate::context::ContextState>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unreviewed_input: &'a Option<serde_json::Value>,
     }
     Ok(serde_json::to_string(&Envelope {
         format_version: if checkpoint.guardrail.is_some() { 3 } else { 2 },
@@ -347,6 +353,7 @@ fn encode_agent_state(checkpoint: &AgentCheckpoint) -> Result<String> {
         step: &checkpoint.step,
         guardrail: &checkpoint.guardrail,
         context: &checkpoint.context,
+        unreviewed_input: &checkpoint.unreviewed_input,
     })?)
 }
 
@@ -418,6 +425,7 @@ fn decode_agent_state(value: &str) -> Result<AgentCheckpoint> {
         step,
         guardrail,
         context,
+        unreviewed_input: object.remove("unreviewed_input"),
     })
 }
 
@@ -1867,6 +1875,40 @@ impl crate::Registry {
 }
 
 impl crate::Runtime {
+    /// Asks the input reviewers in order; the first that refuses or fails ends the run.
+    async fn review_agent_input(
+        &self,
+        run_id: &crate::RunId,
+        node_id: &str,
+        agent: &AgentDefinition,
+        input: serde_json::Value,
+    ) -> Result<()> {
+        use crate::processors::{ProcessorContext, ProcessorStage};
+        let processors = &self.inner.registry.processors;
+        let request: String = sqlx::query_scalar("SELECT request FROM runs WHERE id=?")
+            .bind(run_id)
+            .fetch_one(&self.inner.pool)
+            .await?;
+        let request: crate::StartRun = crate::runtime::decode(&request)?;
+        let context = ProcessorContext {
+            run_id: run_id.to_owned(),
+            node_instance_id: node_id.to_owned(),
+            stage: ProcessorStage::InputReview,
+            request_context: request.request_context,
+        };
+        for reference in
+            processors.references_for_stage(&agent.input_processors, ProcessorStage::InputReview)?
+        {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(agent.model_settings.timeout.step_ms),
+                processors.process_input_review(&reference, context.clone(), input.clone()),
+            )
+            .await
+            .map_err(|_| Error::Invalid("input review timed out".into()))??;
+        }
+        Ok(())
+    }
+
     async fn wait_agent_stop(&self, run_id: &crate::RunId) -> Result<()> {
         // Subscribe before reading the persisted stop intent so notifications between commit and wait are not lost.
         let mut notify = self.watch_run(run_id);
@@ -2452,6 +2494,12 @@ impl crate::Runtime {
         if has_output_step {
             state.guardrail = Some(GuardrailState::default());
         }
+        if self.inner.registry.processors.has_stage(
+            &agent.input_processors,
+            crate::processors::ProcessorStage::InputReview,
+        )? {
+            state.unreviewed_input = Some(input);
+        }
         sqlx::query("INSERT INTO agent_snapshots (node_instance_id,run_id,agent_id,agent_version,rig_version,snapshot,turn) VALUES (?,?,?,?,?,?,0)")
             .bind(&node.id).bind(&run.id).bind(agent_id).bind(version).bind(RIG_VERSION).bind(encode_agent_state(&state)?)
             .execute(&mut *db).await?;
@@ -2809,6 +2857,28 @@ impl crate::Runtime {
                         ));
                     }
                 }
+            }
+            if let Some(input) = state.unreviewed_input.take() {
+                // Other services answer in their own time, so the review must not hold up other runs.
+                drop(guard);
+                let reviewed = tokio::select! {
+                    biased;
+                    stopped = self.wait_agent_stop(run_id) => { stopped?; None },
+                    reviewed = self.review_agent_input(run_id, node_id, agent, input) => Some(reviewed),
+                };
+                let Some(reviewed) = reviewed else {
+                    return Ok(());
+                };
+                reviewed?;
+                guard = self.inner.gate.lock().await;
+                sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=? AND run_id=? AND snapshot=?")
+                    .bind(encode_agent_state(&state)?)
+                    .bind(node_id)
+                    .bind(run_id)
+                    .bind(row.get::<&str, _>(1))
+                    .execute(&self.inner.pool)
+                    .await?;
+                continue;
             }
             let saved_turn: i64 = row.get(2);
             let step = state
@@ -5261,6 +5331,7 @@ mod tests {
             step: serde_json::from_value(value.get("step").cloned().unwrap_or_default()).unwrap(),
             guardrail: None,
             context: None,
+            unreviewed_input: None,
         }
     }
 
@@ -5328,10 +5399,11 @@ mod tests {
                 call,
             ])))],
         };
-        let checkpoint = AgentCheckpoint {
+        let mut checkpoint = AgentCheckpoint {
             state,
             guardrail: None,
             context: None,
+            unreviewed_input: None,
             step: Some(AgentStepCheckpoint {
                 turn: 1,
                 rig_message_count: 1,
@@ -5352,6 +5424,10 @@ mod tests {
                 serde_json::to_value(&checkpoint).unwrap()
             );
         }
+        // Losing this field would skip the review.
+        checkpoint.unreviewed_input = Some(json!("hello"));
+        let restored = decode_agent_state(&encode_agent_state(&checkpoint).unwrap()).unwrap();
+        assert_eq!(restored.unreviewed_input, checkpoint.unreviewed_input);
     }
 
     #[test]

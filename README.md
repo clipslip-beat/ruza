@@ -235,6 +235,9 @@ runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into
   request context; the choice is frozen when the run is admitted.
 - Processors register on `Registry::processors_mut()` / `register_processor`, including
   `ApiError` processors for provider failures and `register_output_stream` for streamed text.
+- `register_input_review` adds an asynchronous check of a run's input, such as a moderation service
+  or a small classifier model. It runs once, before the first model call. A run it refuses ends as
+  `tripwire`; if the check fails or times out, the run fails.
 - Built-in processors (`Registry::register_builtin_processors`): `ruza.unicode_normalize` folds
   text to NFKC and strips zero-width and bidirectional control characters that can hide
   instructions; `ruza.redact` replaces or blocks email addresses, phone numbers, Luhn-checked card

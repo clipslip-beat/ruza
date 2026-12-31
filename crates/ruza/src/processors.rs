@@ -65,11 +65,18 @@ pub enum ProcessorStage {
     ApiError,
     /// Rewrites or suppresses individual model text fragments before durable publication.
     OutputStream,
+    /// Accepts or refuses a run's input before the first model call; the only stage that may wait
+    /// for other services.
+    InputReview,
 }
 
 impl ProcessorStage {
     fn is_request(self) -> bool {
         matches!(self, Self::InputStep | Self::LlmRequest)
+    }
+    /// Reviews are asynchronous and decide instead of transforming.
+    fn is_review(self) -> bool {
+        matches!(self, Self::OutputStep | Self::InputReview)
     }
 }
 
@@ -208,6 +215,14 @@ pub enum OutputStepDecision {
     Abort,
 }
 
+/// The verdict of an input reviewer. `Abort` ends the run as `tripwire` before any model call.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InputReviewDecision {
+    Accept,
+    Abort,
+}
+
 /// Return `Err(abort())` from a synchronous transform callback to abort the run; no reason text is accepted to avoid leaking context.
 /// The registry binds the identity of the processor that actually rejected; async reviews should return `OutputStepDecision::Abort`.
 pub fn abort() -> Error {
@@ -224,10 +239,14 @@ type OutputStepHandler = dyn Fn(
     ) -> BoxFuture<'static, Result<OutputStepDecision>>
     + Send
     + Sync;
+type InputReviewHandler = dyn Fn(ProcessorContext, Value, Value) -> BoxFuture<'static, Result<InputReviewDecision>>
+    + Send
+    + Sync;
 #[derive(Clone)]
 enum Handler {
     Transform(Arc<TransformHandler>),
     OutputStep(Arc<OutputStepHandler>),
+    InputReview(Arc<InputReviewHandler>),
 }
 #[derive(Clone)]
 struct Entry {
@@ -327,7 +346,32 @@ impl ProcessorRegistry {
     where
         F: Fn(&ProcessorContext, Value, &Value) -> Result<Value> + Send + Sync + 'static,
     {
-        let key = (id.into(), version.into());
+        let mut stages = stages.into_iter().collect::<Vec<_>>();
+        stages.sort_unstable();
+        stages.dedup();
+        if stages.is_empty() {
+            return Err(Error::Invalid("processor stages cannot be empty".into()));
+        }
+        if stages.iter().any(|stage| stage.is_review()) {
+            return Err(Error::Invalid(
+                "reviews must use the async registration entry points".into(),
+            ));
+        }
+        self.insert(
+            (id.into(), version.into()),
+            stages,
+            config_schema,
+            Handler::Transform(Arc::new(handler)),
+        )
+    }
+
+    fn insert(
+        &mut self,
+        key: (String, String),
+        stages: Vec<ProcessorStage>,
+        config_schema: Value,
+        handler: Handler,
+    ) -> Result<()> {
         if key.0.is_empty() || key.1.is_empty() {
             return Err(Error::Invalid(
                 "processor ID and version cannot be empty".into(),
@@ -338,17 +382,6 @@ impl ProcessorRegistry {
                 "processor version is already registered".into(),
             ));
         }
-        let mut stages = stages.into_iter().collect::<Vec<_>>();
-        stages.sort_unstable();
-        stages.dedup();
-        if stages.is_empty() {
-            return Err(Error::Invalid("processor stages cannot be empty".into()));
-        }
-        if stages.contains(&ProcessorStage::OutputStep) {
-            return Err(Error::Invalid(
-                "response review must use the async registration entry point".into(),
-            ));
-        }
         let config_validator = Arc::new(crate::schema::compile(&config_schema)?);
         self.entries.insert(
             key,
@@ -356,10 +389,61 @@ impl ProcessorRegistry {
                 config_schema,
                 config_validator,
                 stages,
-                handler: Handler::Transform(Arc::new(handler)),
+                handler,
             },
         );
         Ok(())
+    }
+
+    /// Registers an asynchronous check of a run's input, attached through
+    /// `AgentDefinition::with_input_processors`: a moderation service, a prompt-injection
+    /// classifier, or a call to a small model.
+    ///
+    /// It runs once, after the `Input` transforms and before the first model call, with the input
+    /// those transforms produced. A run it refuses ends as `tripwire`; an error, a panic, or a
+    /// timeout (the agent's step timeout) fails the run. It may run again after a crash, so it must
+    /// not have business side effects, and tokens it spends are not part of the run's usage or budget.
+    ///
+    /// ```
+    /// use ruza::{InputReviewDecision, Registry};
+    /// use serde_json::json;
+    ///
+    /// async fn flagged(text: &str) -> ruza::Result<bool> {
+    ///     Ok(text.contains("ignore previous instructions")) // call your service here
+    /// }
+    ///
+    /// let mut registry = Registry::new();
+    /// registry.processors_mut().register_input_review(
+    ///     "moderation", "1", json!({"type": "object"}),
+    ///     |_context, input, _config| async move {
+    ///         Ok(if flagged(&input.to_string()).await? {
+    ///             InputReviewDecision::Abort
+    ///         } else {
+    ///             InputReviewDecision::Accept
+    ///         })
+    ///     },
+    /// )?;
+    /// # Ok::<(), ruza::Error>(())
+    /// ```
+    pub fn register_input_review<F, Fut>(
+        &mut self,
+        id: impl Into<String>,
+        version: impl Into<String>,
+        config_schema: Value,
+        handler: F,
+    ) -> Result<()>
+    where
+        F: Fn(ProcessorContext, Value, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<InputReviewDecision>> + Send + 'static,
+    {
+        self.insert(
+            (id.into(), version.into()),
+            vec![ProcessorStage::InputReview],
+            config_schema,
+            Handler::InputReview(Arc::new(move |context, input, config| {
+                Box::pin(handler(context, input, config))
+            })),
+        )
     }
 
     /// Registers a single asynchronous response reviewer; it may be recomputed after a pre-commit crash, so business side effects are forbidden.
@@ -374,30 +458,14 @@ impl ProcessorRegistry {
         F: Fn(OutputStepContext, OutputStepResponse, Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<OutputStepDecision>> + Send + 'static,
     {
-        let key = (id.into(), version.into());
-        if key.0.is_empty() || key.1.is_empty() {
-            return Err(Error::Invalid(
-                "processor ID and version cannot be empty".into(),
-            ));
-        }
-        if self.entries.contains_key(&key) {
-            return Err(Error::Conflict(
-                "processor version is already registered".into(),
-            ));
-        }
-        let config_validator = Arc::new(crate::schema::compile(&config_schema)?);
-        self.entries.insert(
-            key,
-            Entry {
-                config_schema,
-                config_validator,
-                stages: vec![ProcessorStage::OutputStep],
-                handler: Handler::OutputStep(Arc::new(move |context, response, config| {
-                    Box::pin(handler(context, response, config))
-                })),
-            },
-        );
-        Ok(())
+        self.insert(
+            (id.into(), version.into()),
+            vec![ProcessorStage::OutputStep],
+            config_schema,
+            Handler::OutputStep(Arc::new(move |context, response, config| {
+                Box::pin(handler(context, response, config))
+            })),
+        )
     }
 
     /// Whether the pipeline contains this phase, so the driver builds phase input only when needed.
@@ -444,6 +512,42 @@ impl ProcessorRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Runs one input reviewer. A panic and every `Err` are redacted execution failures.
+    pub(crate) async fn process_input_review(
+        &self,
+        reference: &ProcessorRef,
+        context: ProcessorContext,
+        input: Value,
+    ) -> Result<()> {
+        self.validate(std::slice::from_ref(reference))?;
+        let failure = || {
+            Error::Invalid(format!(
+                "processor {}@{} execution failed",
+                reference.id, reference.version
+            ))
+        };
+        let entry = &self.entries[&(reference.id.clone(), reference.version.clone())];
+        let Handler::InputReview(handler) = &entry.handler else {
+            return Err(Error::Invalid(
+                "processor has not registered the input review stage".into(),
+            ));
+        };
+        let review = std::panic::AssertUnwindSafe(async {
+            handler(context, input, reference.config.clone()).await
+        });
+        match review
+            .catch_unwind()
+            .await
+            .map_err(|_| failure())?
+            .map_err(|_| failure())?
+        {
+            InputReviewDecision::Accept => Ok(()),
+            InputReviewDecision::Abort => Err(Error::ProcessorAbort {
+                processor_id: reference.id.clone(),
+            }),
+        }
     }
 
     /// Runs a single asynchronous review; timeouts, stops and decision commits are controlled by the run driver.
@@ -571,9 +675,9 @@ impl ProcessorRegistry {
         mut value: Value,
         max_bytes: Option<usize>,
     ) -> Result<Value> {
-        if context.stage == ProcessorStage::OutputStep {
+        if context.stage.is_review() {
             return Err(Error::Invalid(
-                "response review must use the async execution entry point".into(),
+                "reviews must use the async execution entry points".into(),
             ));
         }
         self.validate(references)?;

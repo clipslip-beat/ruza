@@ -1318,9 +1318,17 @@ impl Registry {
                 ProcessorStage::Output,
                 ProcessorStage::InputStep,
                 ProcessorStage::LlmRequest,
+                ProcessorStage::InputReview,
             ],
         )?;
-        self.processors.validate(output)?;
+        if self
+            .processors
+            .has_stage(output, ProcessorStage::InputReview)?
+        {
+            return Err(Error::Invalid(
+                "processor stage is not applicable to this pipeline".into(),
+            ));
+        }
         self.processors.validate_stages(tool_result, SYNC_STAGES)?;
         self.processors.validate_stages(llm_response, SYNC_STAGES)?;
         if ruza_max_output_retries > 0
