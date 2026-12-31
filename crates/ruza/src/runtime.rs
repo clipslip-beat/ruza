@@ -89,6 +89,20 @@ pub(crate) fn validate_budget_spec(spec: &crate::options::BudgetSpec) -> Result<
     Ok(())
 }
 
+/// Lets a new run spend from its parent's budget; `false` when the parent has none.
+async fn join_budget_in_tx(
+    db: &mut sqlx::SqliteConnection,
+    run_id: &crate::RunId,
+    parent_run_id: &crate::RunId,
+) -> Result<bool> {
+    let joined = sqlx::query("INSERT INTO run_budget_members(run_id,root_run_id) SELECT ?,root_run_id FROM run_budget_members WHERE run_id=?")
+        .bind(run_id)
+        .bind(parent_run_id)
+        .execute(db)
+        .await?;
+    Ok(joined.rows_affected() > 0)
+}
+
 /// Atomically reserves or records shared budget usage inside the caller's write transaction.
 pub(crate) async fn reserve_budget_in_tx(
     db: &mut sqlx::SqliteConnection,
@@ -442,7 +456,7 @@ pub(crate) fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
 }
 
 #[derive(Clone, Copy)]
-enum AdmissionOrigin<'a> {
+pub(crate) enum AdmissionOrigin<'a> {
     Delegation {
         peer: &'a str,
         request: &'a crate::delegation::SubmitRequest,
@@ -450,6 +464,10 @@ enum AdmissionOrigin<'a> {
     Direct,
     Inbox {
         inbox_id: &'a str,
+    },
+    /// A model review of another run's input; it spends from that run's budget.
+    InputReview {
+        parent_run_id: &'a crate::RunId,
     },
     ObservationJob,
     DirectTool {
@@ -2253,7 +2271,11 @@ impl Runtime {
         .await
     }
 
-    async fn start_internal(&self, request: StartRun, origin: AdmissionOrigin<'_>) -> Result<Run> {
+    pub(crate) async fn start_internal(
+        &self,
+        request: StartRun,
+        origin: AdmissionOrigin<'_>,
+    ) -> Result<Run> {
         self.start_internal_with_budget(request, origin, None).await
     }
 
@@ -2268,7 +2290,10 @@ impl Runtime {
         }
         // Keep admission-only options in the durable request without changing StartRun's Rust fields.
         let mut durable_request = serde_json::to_value(&request)?;
-        let internal_observation = matches!(origin, AdmissionOrigin::ObservationJob);
+        let internal_observation = matches!(
+            origin,
+            AdmissionOrigin::ObservationJob | AdmissionOrigin::InputReview { .. }
+        );
         if internal_observation
             != (request.target.kind == TargetKind::Agent
                 && crate::memory::observations::semantic::is_internal_agent(&request.target.id))
@@ -2292,6 +2317,7 @@ impl Runtime {
                 AdmissionOrigin::Delegation { .. }
                 | AdmissionOrigin::Direct
                 | AdmissionOrigin::Inbox { .. }
+                | AdmissionOrigin::InputReview { .. }
                 | AdmissionOrigin::ObservationJob
                 | AdmissionOrigin::DirectTool { .. } => (None, None, None, None),
                 AdmissionOrigin::Preview { agent_id, request } => {
@@ -2960,6 +2986,7 @@ impl Runtime {
                 origin,
                 AdmissionOrigin::Judge { .. }
                     | AdmissionOrigin::ExperimentCase { .. }
+                    | AdmissionOrigin::InputReview { .. }
                     | AdmissionOrigin::ObservationJob
                     | AdmissionOrigin::DirectTool { .. }
             ) && (self.inner.registry.semantic_recall().is_some()
@@ -3038,43 +3065,25 @@ impl Runtime {
                     .inner
                     .has_budgets
                     .load(std::sync::atomic::Ordering::Acquire)
+                && join_budget_in_tx(&mut tx, &run.id, &child_request.parent_run_id).await?
             {
-                let root_budget: Option<String> =
-                    sqlx::query_scalar("SELECT root_run_id FROM run_budget_members WHERE run_id=?")
-                        .bind(&child_request.parent_run_id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                if let Some(root_run_id) = root_budget {
-                    sqlx::query("INSERT INTO run_budget_members(run_id,root_run_id) VALUES (?,?)")
-                        .bind(&run.id)
-                        .bind(&root_run_id)
-                        .execute(&mut *tx)
-                        .await?;
-                    self.reserve_budget_in_tx(&mut tx, &run.id, 0, 0, 1, Some(0))
-                        .await?;
-                }
+                self.reserve_budget_in_tx(&mut tx, &run.id, 0, 0, 1, Some(0))
+                    .await?;
             }
-            if let Some(parent_id) = &background_parent {
-                let root: Option<String> =
-                    sqlx::query_scalar("SELECT root_run_id FROM run_budget_members WHERE run_id=?")
-                        .bind(parent_id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                if let Some(root) = root {
-                    sqlx::query("INSERT INTO run_budget_members(run_id,root_run_id) VALUES (?,?)")
-                        .bind(&run.id)
-                        .bind(root)
-                        .execute(&mut *tx)
-                        .await?;
-                    reserve_budget_in_tx(&mut tx, &run.id, 0, 0, 1, Some(0))
-                        .await
-                        .map_err(|error| match error {
-                            Error::Conflict(message) if completion_parent.is_some() => {
-                                Error::Invalid(message)
-                            }
-                            other => other,
-                        })?;
-                }
+            if let Some(parent_id) = &background_parent
+                && join_budget_in_tx(&mut tx, &run.id, parent_id).await?
+            {
+                reserve_budget_in_tx(&mut tx, &run.id, 0, 0, 1, Some(0))
+                    .await
+                    .map_err(|error| match error {
+                        Error::Conflict(message) if completion_parent.is_some() => {
+                            Error::Invalid(message)
+                        }
+                        other => other,
+                    })?;
+            }
+            if let AdmissionOrigin::InputReview { parent_run_id } = origin {
+                join_budget_in_tx(&mut tx, &run.id, parent_run_id).await?;
             }
             if let Some(task_id) = task_id {
                 crate::harness::bind_in_tx(&mut tx, task_id, &run.id).await?;
@@ -3115,7 +3124,7 @@ impl Runtime {
             }
             {
                 let mut rows = sqlx::query(
-                    "SELECT data FROM messages WHERE thread_id=? AND rowid>? AND json_extract(data,'$.role')!=? ORDER BY rowid DESC LIMIT ?",
+                    "SELECT data FROM messages WHERE thread_id=? AND rowid>? AND json_extract(data,'$.role')!=? AND json_extract(data,'$.withheld') IS NULL ORDER BY rowid DESC LIMIT ?",
                 )
                 .bind(&run.thread_id)
                 .bind(summary.as_ref().map_or(0, |summary| summary.through_rowid))
@@ -3209,6 +3218,24 @@ impl Runtime {
                 sqlx::query("UPDATE thread_inbox SET status='dispatched',run_id=? WHERE id=? AND status='queued'")
                     .bind(&run.id).bind(inbox_id).execute(&mut *tx).await?;
             }
+            let message = Message {
+                id: typed_id(IdKind::Message),
+                thread_id: run.thread_id.clone(),
+                run_id: run.id.clone(),
+                role: if completion_parent.is_some() {
+                    "background_result".into()
+                } else {
+                    "user".into()
+                },
+                content: run.input.clone(),
+                created_at: now(),
+            };
+            sqlx::query("INSERT INTO messages VALUES (?,?,?)")
+                .bind(&message.id)
+                .bind(&message.thread_id)
+                .bind(encode(&message)?)
+                .execute(&mut *tx)
+                .await?;
             let mut input_abort = None;
             if direct_tool.is_some() {
                 sqlx::query("INSERT INTO node_instances VALUES (?,?,?,?,?,?,0,?,NULL,NULL,?,?)")
@@ -3313,24 +3340,6 @@ impl Runtime {
                     .execute(&mut *tx)
                     .await?;
             }
-            let message = Message {
-                id: typed_id(IdKind::Message),
-                thread_id: run.thread_id.clone(),
-                run_id: run.id.clone(),
-                role: if completion_parent.is_some() {
-                    "background_result".into()
-                } else {
-                    "user".into()
-                },
-                content: run.input.clone(),
-                created_at: now(),
-            };
-            sqlx::query("INSERT INTO messages VALUES (?,?,?)")
-                .bind(&message.id)
-                .bind(&message.thread_id)
-                .bind(encode(&message)?)
-                .execute(&mut *tx)
-                .await?;
             let mut initial = run.clone();
             initial.last_seq = 1;
             let data = json!({"run":initial});

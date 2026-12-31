@@ -179,7 +179,7 @@ runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into
 - 预算：`Runtime::start_with_budget`（或 `POST /v1/runs` 上的 `budget`）为当前运行及其委派的所有内容限制模型调用次数、工具调用次数、token 数、子运行数以及估算费用。费用上限 `max_cost_micro_usd` 的单位为百万分之一美元（`500000` 即 0.50 美元），并在每次模型调用前检查，因此刚好超出上限的那次调用仍会完成。一旦有调用没有已知价格，就不再发起新的模型调用。
 - `Registry::register_agent_selector` 根据私有请求上下文为每次请求选择模型和工具子集；该选择在运行准入时冻结。
 - 处理器通过 `Registry::processors_mut()` / `register_processor` 注册，包括处理提供方故障的 `ApiError` 处理器和用于流式文本的 `register_output_stream`。
-- `register_input_review` 为运行的输入添加异步检查，例如内容审核服务或小型分类模型。它会在首次模型调用前执行一次。被其拒绝的运行会以 `tripwire` 状态结束；若检查失败或超时，运行则会失败。
+- `Registry::register_input_moderation(id, version, InputModeration::new(model_ref, policy))` 可在 Agent 自身的模型读取每次运行的输入前，先让指定模型依据你的策略进行检查；通过 `with_input_processors` 挂载。被拒绝的运行会以 `tripwire` 状态结束；若未得出判定结果，运行则会失败。该检查消耗的 token 会计入本次运行的用量与预算。`register_input_review` 则可使用你自己的异步检查（例如内容审核服务）执行同样的检查。被拒绝或未能得出判定结果的输入仍会在线程中保持可见，但不会进入后续运行的历史、摘要和召回中。
 - 内置处理器（`Registry::register_builtin_processors`）：`ruza.unicode_normalize` 会将文本折叠为 NFKC 规范形式，并剥离可能隐藏指令的零宽字符和双向控制字符；`ruza.redact` 会替换或拦截电子邮箱、电话号码、通过 Luhn 校验的银行卡号、IPv4 地址、常见 API Key、私钥以及自定义模式。在 `with_tool_result_processors` 中请使用对应的 `.tool_result` 变体。
 - 仅当失败的调用尚未发布任何内容时才会切换回退模型，因此已经开始流式输出的回复绝不会被替换或重复。
 - 当出现限流、过载或连接断开，且失败的调用尚未发布任何内容时，系统会使用同一请求进行重试：默认重试两次，可通过 `ModelSettings::with_max_retries` 设置（设为 `0` 则关闭）。等待时间遵循提供方的 `Retry-After` 或采用指数退避；若等待时间超过一分钟或会超出单步超时，则直接使该次调用失败。配置回退模型时，仅对最后一个模型进行重试。

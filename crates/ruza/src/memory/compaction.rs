@@ -217,7 +217,7 @@ async fn plan_in_tx(
     let latest = latest_summary_in_tx(db, thread_id).await?;
     let after = latest.as_ref().map_or(0, |summary| summary.through_rowid);
     let rows = sqlx::query(
-        "SELECT data FROM messages WHERE thread_id=? AND rowid>? AND json_extract(data,'$.role')!=? ORDER BY rowid",
+        "SELECT data FROM messages WHERE thread_id=? AND rowid>? AND json_extract(data,'$.role')!=? AND json_extract(data,'$.withheld') IS NULL ORDER BY rowid",
     )
     .bind(thread_id)
     .bind(after)

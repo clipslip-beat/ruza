@@ -592,6 +592,8 @@ impl Runtime {
         Ok(result)
     }
 
+    /// The newest messages of a thread that fit `window`, as a run started now would read them:
+    /// without inputs that an input processor or reviewer refused.
     pub async fn context_messages(
         &self,
         scope: &MemoryScope,
@@ -611,7 +613,7 @@ impl Runtime {
         let limit = i64::try_from(window.last_messages)
             .map_err(|_| Error::Invalid("invalid message window parameters".into()))?;
         let mut rows =
-            sqlx::query("SELECT data FROM messages WHERE thread_id=? ORDER BY rowid DESC LIMIT ?")
+            sqlx::query("SELECT data FROM messages WHERE thread_id=? AND json_extract(data,'$.withheld') IS NULL ORDER BY rowid DESC LIMIT ?")
                 .bind(thread)
                 .bind(limit)
                 .fetch(&self.inner.pool);

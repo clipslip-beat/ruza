@@ -6,6 +6,7 @@ use ruza::processors::{ProcessorRef, ProcessorStage, abort};
 use ruza::{
     AgentDefinition, AgentModel, EventKind, InputReviewDecision, Registry, Run, RunStatus, Runtime,
     ScriptedTurn, StartRun, Target, TargetKind, Workflow, WorkflowNode,
+    memory::{ContextWindow, MemoryScope},
 };
 use serde_json::{Value, json};
 use std::{
@@ -286,4 +287,144 @@ fn an_input_review_belongs_to_the_input_processors_only() {
         |_, value, _| Ok(value),
     );
     assert!(matches!(synchronous, Err(ruza::Error::Invalid(_))));
+}
+
+/// The user messages that the model of a thread's next run would read.
+async fn history(runtime: &Runtime, run: &Run) -> Vec<Value> {
+    let scope = MemoryScope {
+        resource_id: "local".into(),
+        thread_id: Some(run.thread_id.clone()),
+    };
+    let window = ContextWindow::default();
+    let messages = runtime.context_messages(&scope, window).await.unwrap();
+    let users = messages
+        .into_iter()
+        .filter(|message| message.role == "user");
+    users.map(|message| message.content).collect()
+}
+
+#[tokio::test]
+async fn an_input_reaches_no_later_model_unless_it_was_accepted() {
+    let registry = registry(|_, input, _| async move {
+        match input.as_str().unwrap() {
+            "refuse" => Ok(InputReviewDecision::Abort),
+            "error" => Err(ruza::Error::Internal("no answer".into())),
+            "hang" => std::future::pending().await,
+            _ => Ok(InputReviewDecision::Accept),
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(dir.path().join("db"), registry)
+        .await
+        .unwrap();
+    let thread = runtime.create_thread(None, None).await.unwrap().id;
+    for input in ["first", "refuse", "error", "hang", "second"] {
+        let target = Target::new(TargetKind::Agent, "agent");
+        let request = StartRun::new(input, &thread, target, json!(input));
+        let run = runtime.start(request).await.unwrap();
+        if input == "hang" {
+            runtime.cancel(&run.id).await.unwrap();
+        }
+        let run = finished(&runtime, &run).await;
+        let accepted = matches!(input, "first" | "second");
+        assert_eq!(run.status == RunStatus::Success, accepted, "{input}");
+        let expected = match input {
+            "second" => json!(["first", "second"]),
+            _ => json!(["first"]),
+        };
+        assert_eq!(json!(history(&runtime, &run).await), expected, "{input}");
+    }
+    // People still see every message.
+    let messages = runtime.messages(&thread).await.unwrap();
+    let inputs = messages.iter().filter(|message| message.role == "user");
+    assert_eq!(inputs.count(), 5);
+}
+
+#[tokio::test]
+async fn an_input_refused_by_a_synchronous_processor_reaches_no_later_model() {
+    let mut registry = Registry::new();
+    registry.register_builtin_processors().unwrap();
+    let block = json!({"action": "block"});
+    registry
+        .register_agent(
+            AgentDefinition::new(
+                "agent",
+                "1",
+                AgentModel::Scripted {
+                    turns: vec![ScriptedTurn::text("done")],
+                },
+            )
+            .with_input_processors(vec![ProcessorRef::new("ruza.redact", "1", block)]),
+        )
+        .unwrap();
+    registry
+        .register_workflow(Workflow::new(
+            "flow",
+            "1",
+            WorkflowNode::agent("ask", "agent", None),
+        ))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(dir.path().join("db"), registry)
+        .await
+        .unwrap();
+    for target in [
+        Target::new(TargetKind::Agent, "agent"),
+        Target::new(TargetKind::Workflow, "flow"),
+    ] {
+        let thread = runtime.create_thread(None, None).await.unwrap().id;
+        for (input, status) in [
+            ("write to ann@example.com", RunStatus::Tripwire),
+            // Without the refused message in its history, the thread goes on.
+            ("hello", RunStatus::Success),
+        ] {
+            let id = format!("{thread}{input}");
+            let request = StartRun::new(id, &thread, target.clone(), json!(input));
+            let run = runtime.start(request).await.unwrap();
+            let run = finished(&runtime, &run).await;
+            assert_eq!(run.status, status, "{:?}", run.error);
+            let seen = history(&runtime, &run).await;
+            assert!(!json!(seen).to_string().contains("ann@"), "{seen:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_accepting_node_does_not_speak_for_another() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    // Of the two nodes that review the input "split", only one gets an answer.
+    let mut registry = registry(move |_, input, _| {
+        let hang = input == "split" && counter.fetch_add(1, Ordering::SeqCst) == 1;
+        async move {
+            if hang {
+                std::future::pending::<()>().await;
+            }
+            Ok(InputReviewDecision::Accept)
+        }
+    });
+    let ask = |id| WorkflowNode::agent(id, "agent", None);
+    registry
+        .register_workflow(Workflow::new(
+            "flow",
+            "1",
+            WorkflowNode::parallel("both", 2, vec![ask("a"), ask("b")]),
+        ))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(dir.path().join("db"), registry)
+        .await
+        .unwrap();
+    for (input, status, seen) in [
+        ("agreed", RunStatus::Success, json!(["agreed"])),
+        ("split", RunStatus::Failed, json!([])),
+    ] {
+        let thread = runtime.create_thread(None, None).await.unwrap();
+        let target = Target::new(TargetKind::Workflow, "flow");
+        let request = StartRun::new(input, thread.id, target, json!(input));
+        let run = runtime.start(request).await.unwrap();
+        let run = finished(&runtime, &run).await;
+        assert_eq!(run.status, status, "{input}: {:?}", run.error);
+        assert_eq!(json!(history(&runtime, &run).await), seen, "{input}");
+    }
 }

@@ -97,7 +97,8 @@ pub struct ModelUsage {
 #[non_exhaustive]
 pub struct RunUsageEntry {
     pub run_id: crate::RunId,
-    /// The run that delegated or started this one; `None` for the requested run.
+    /// The run that delegated or started this one, or whose input this one reviewed; `None` for
+    /// the requested run.
     pub parent_run_id: Option<crate::RunId>,
     #[serde(flatten)]
     pub totals: UsageTotals,
@@ -108,7 +109,8 @@ pub struct RunUsageEntry {
 #[non_exhaustive]
 pub struct RunUsage {
     pub run_id: crate::RunId,
-    /// The requested run together with its delegated and background runs, at any depth.
+    /// The requested run together with its delegated and background runs, at any depth, and the
+    /// model reviews of their inputs.
     pub total: UsageTotals,
     /// `total` split by the model that answered, in order of first use.
     pub models: Vec<ModelUsage>,
@@ -177,6 +179,17 @@ impl Runtime {
                     "SELECT t.run_id FROM background_tasks b JOIN tasks t ON t.id=b.task_id WHERE b.parent_run_id=? AND t.run_id IS NOT NULL ORDER BY b.rowid",
                 )
                 .bind(&id)
+                .fetch_all(&mut *tx)
+                .await?,
+            );
+            // The sorted index on request IDs holds all reviews of this run between two bounds.
+            let reviews = crate::agent::input_review::request_prefix(&id);
+            children.extend(
+                sqlx::query_scalar::<_, crate::RunId>(
+                    "SELECT id FROM runs WHERE request_id>=? AND request_id<? ORDER BY rowid",
+                )
+                .bind(&reviews)
+                .bind(format!("{reviews}~"))
                 .fetch_all(&mut *tx)
                 .await?,
             );

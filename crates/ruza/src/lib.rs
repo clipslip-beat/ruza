@@ -11,6 +11,7 @@
 //! | Workflows | [`Workflow`], [`WorkflowNode`], [`TypedChain`], [`WorkflowState`] |
 //! | Token budgets, conversation compaction | [`context`], [`ContextBudget`], [`memory::ConversationCompactionConfig`] |
 //! | Built-in input and output processors | [`processors::builtin`] |
+//! | Input moderation | [`InputModeration`], [`ProcessorRegistry::register_input_review`] |
 //! | Tool search for large tool sets | [`ToolSearch`], [`tool_search`] |
 //! | Thread titles | [`memory::ThreadTitleConfig`] |
 //! | Working memory, observation notes, recall | [`memory`] |
@@ -92,6 +93,7 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 mod agent;
+pub use agent::input_review::InputModeration;
 pub use agent::selection::AgentSelection;
 pub mod code_mode;
 pub mod config;

@@ -247,6 +247,8 @@ enum Handler {
     Transform(Arc<TransformHandler>),
     OutputStep(Arc<OutputStepHandler>),
     InputReview(Arc<InputReviewHandler>),
+    /// Version of the internal agent whose model gives the verdict.
+    ModelReview(String),
 }
 #[derive(Clone)]
 struct Entry {
@@ -403,6 +405,8 @@ impl ProcessorRegistry {
     /// those transforms produced. A run it refuses ends as `tripwire`; an error, a panic, or a
     /// timeout (the agent's step timeout) fails the run. It may run again after a crash, so it must
     /// not have business side effects, and tokens it spends are not part of the run's usage or budget.
+    /// To ask a model instead, use
+    /// [`Registry::register_input_moderation`](crate::Registry::register_input_moderation).
     ///
     /// ```
     /// use ruza::{InputReviewDecision, Registry};
@@ -512,6 +516,28 @@ impl ProcessorRegistry {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn insert_model_review(
+        &mut self,
+        reference: &ProcessorRef,
+        agent_version: String,
+    ) -> Result<()> {
+        self.insert(
+            (reference.id.clone(), reference.version.clone()),
+            vec![ProcessorStage::InputReview],
+            serde_json::json!({"type": "object", "additionalProperties": false}),
+            Handler::ModelReview(agent_version),
+        )
+    }
+
+    /// The internal agent version behind a reviewer that asks a model.
+    pub(crate) fn model_reviewer(&self, reference: &ProcessorRef) -> Option<&str> {
+        let key = (reference.id.clone(), reference.version.clone());
+        match &self.entries.get(&key)?.handler {
+            Handler::ModelReview(version) => Some(version),
+            _ => None,
+        }
     }
 
     /// Runs one input reviewer. A panic and every `Err` are redacted execution failures.

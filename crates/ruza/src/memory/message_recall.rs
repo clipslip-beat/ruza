@@ -149,6 +149,7 @@ async fn prepare_messages(
         "SELECT m.data,e.embedding FROM messages m JOIN threads t ON t.id=m.thread_id \
          LEFT JOIN message_embeddings e ON e.message_id=m.id AND e.model_id=? AND e.policy_version=? \
          WHERE json_extract(m.data,'$.role') IN ('user','assistant') \
+           AND json_extract(m.data,'$.withheld') IS NULL \
            AND ((?=0 AND m.thread_id=?) OR (?=1 AND json_extract(t.data,'$.resource_id')=?)) \
          ORDER BY m.rowid DESC LIMIT ?",
     )
@@ -658,6 +659,17 @@ mod tests {
         assert_eq!(windowed.candidates.len(), 2);
         assert_eq!(windowed.candidates[0].0.id, "two");
         assert_eq!(windowed.candidates[1].0.id, "three");
+        // An input that was refused, or never got a verdict, is not recalled.
+        sqlx::query("UPDATE messages SET data=json_set(data,'$.withheld',json('{\"node\":1}')) WHERE id='three'")
+            .execute(&runtime.inner.pool)
+            .await
+            .unwrap();
+        let windowed = prepare_messages(&runtime, &thread.id, &selected, &embedder, "猫")
+            .await
+            .unwrap();
+        assert_eq!(windowed.candidates.len(), 2);
+        assert_eq!(windowed.candidates[0].0.id, "one");
+        assert_eq!(windowed.candidates[1].0.id, "two");
         selected.max_messages = 0;
         assert!(
             prepare_messages(&runtime, &thread.id, &selected, &embedder, "猫")

@@ -15,6 +15,7 @@ mod activity;
 mod background;
 mod delegation;
 mod guardrail;
+pub(crate) mod input_review;
 mod memory;
 pub(crate) mod selection;
 pub(crate) use delegation::CallKind;
@@ -1875,40 +1876,6 @@ impl crate::Registry {
 }
 
 impl crate::Runtime {
-    /// Asks the input reviewers in order; the first that refuses or fails ends the run.
-    async fn review_agent_input(
-        &self,
-        run_id: &crate::RunId,
-        node_id: &str,
-        agent: &AgentDefinition,
-        input: serde_json::Value,
-    ) -> Result<()> {
-        use crate::processors::{ProcessorContext, ProcessorStage};
-        let processors = &self.inner.registry.processors;
-        let request: String = sqlx::query_scalar("SELECT request FROM runs WHERE id=?")
-            .bind(run_id)
-            .fetch_one(&self.inner.pool)
-            .await?;
-        let request: crate::StartRun = crate::runtime::decode(&request)?;
-        let context = ProcessorContext {
-            run_id: run_id.to_owned(),
-            node_instance_id: node_id.to_owned(),
-            stage: ProcessorStage::InputReview,
-            request_context: request.request_context,
-        };
-        for reference in
-            processors.references_for_stage(&agent.input_processors, ProcessorStage::InputReview)?
-        {
-            tokio::time::timeout(
-                std::time::Duration::from_millis(agent.model_settings.timeout.step_ms),
-                processors.process_input_review(&reference, context.clone(), input.clone()),
-            )
-            .await
-            .map_err(|_| Error::Invalid("input review timed out".into()))??;
-        }
-        Ok(())
-    }
-
     async fn wait_agent_stop(&self, run_id: &crate::RunId) -> Result<()> {
         // Subscribe before reading the persisted stop intent so notifications between commit and wait are not lost.
         let mut notify = self.watch_run(run_id);
@@ -2469,11 +2436,16 @@ impl crate::Runtime {
                 stage: crate::processors::ProcessorStage::Input,
                 request_context: request.request_context,
             };
-            self.inner.registry.processors.process(
-                &context,
+            let processors = &self.inner.registry.processors;
+            let processed = processors.process(&context, &agent.input_processors, input.clone());
+            let undecided = processors.has_stage(
                 &agent.input_processors,
-                input.clone(),
-            )?
+                crate::processors::ProcessorStage::InputReview,
+            )?;
+            if undecided || matches!(processed, Err(Error::ProcessorAbort { .. })) {
+                input_review::withhold_input(&mut *db, run, &node.id).await?;
+            }
+            processed?
         };
         let background_task = if self
             .inner
@@ -2861,23 +2833,15 @@ impl crate::Runtime {
             if let Some(input) = state.unreviewed_input.take() {
                 // Other services answer in their own time, so the review must not hold up other runs.
                 drop(guard);
-                let reviewed = tokio::select! {
-                    biased;
-                    stopped = self.wait_agent_stop(run_id) => { stopped?; None },
-                    reviewed = self.review_agent_input(run_id, node_id, agent, input) => Some(reviewed),
-                };
-                let Some(reviewed) = reviewed else {
+                if !self
+                    .review_agent_input(run_id, node_id, agent, input)
+                    .await?
+                {
                     return Ok(());
-                };
-                reviewed?;
-                guard = self.inner.gate.lock().await;
-                sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=? AND run_id=? AND snapshot=?")
-                    .bind(encode_agent_state(&state)?)
-                    .bind(node_id)
-                    .bind(run_id)
-                    .bind(row.get::<&str, _>(1))
-                    .execute(&self.inner.pool)
+                }
+                self.accept_agent_input(run_id, node_id, row.get(1), &encode_agent_state(&state)?)
                     .await?;
+                guard = self.inner.gate.lock().await;
                 continue;
             }
             let saved_turn: i64 = row.get(2);
