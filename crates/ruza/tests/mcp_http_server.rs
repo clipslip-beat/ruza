@@ -8,7 +8,7 @@ use rmcp::{
 };
 use ruza::{Registry, Runtime, ToolDefinition, Workflow, WorkflowNode, mcp::McpServer};
 use serde_json::json;
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 #[tokio::test]
 async fn sdk_http_service_handshake_workflow_and_origin_guard() {
@@ -149,7 +149,12 @@ async fn real_process_streamable_http_handshake_and_workflow() {
         .unwrap();
     let address = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(address) = tokio::fs::read_to_string(dir.path().join("address")).await {
+            // The file exists, still empty, for a moment before the child has written the address.
+            let address = tokio::fs::read_to_string(dir.path().join("address")).await;
+            if let Some(address) = address
+                .ok()
+                .and_then(|text| text.parse::<SocketAddr>().ok())
+            {
                 break address;
             }
             assert!(
