@@ -3,6 +3,7 @@
 //! All durable state transitions, tool ledgers, memory updates, schedules, and evaluations execute
 //! exclusively inside the SDK [`Runtime`]; this crate enforces loopback, Origin, and Bearer token
 //! guards, single-use WebSocket connection tickets, structured error envelopes, and bounded drain.
+//! [`A2aConfig`] also offers agents to other frameworks over the Agent2Agent protocol.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 use std::{
@@ -37,10 +38,12 @@ use tokio_util::{
 };
 use tower_http::{cors::CorsLayer, services::ServeDir};
 
+mod a2a;
 #[cfg(feature = "iroh")]
 pub mod iroh;
 mod progress;
 pub mod providers;
+pub use a2a::{A2aAgent, A2aConfig, A2aSkill};
 #[cfg(feature = "iroh")]
 pub use iroh::IrohTransport;
 
@@ -55,6 +58,8 @@ pub struct ServerConfig {
     /// When explicitly configured, expose authorized workflows at `/mcp`, reusing the server authentication.
     #[cfg(feature = "mcp")]
     pub mcp: Option<ruza::mcp::McpServer>,
+    /// Lets agents built with other frameworks give tasks to these agents over A2A.
+    pub a2a: Option<A2aConfig>,
     #[cfg(feature = "otel")]
     pub otlp_endpoint: Option<String>,
 }
@@ -118,6 +123,18 @@ impl ServerConfig {
                 ));
             }
         }
+        if let Some(a2a) = &self.a2a {
+            a2a.validate(self.token.is_some())?;
+            let taken = |token: &str| {
+                self.token.as_deref() == Some(token)
+                    || self.webhooks.iter().any(|binding| binding.token == token)
+            };
+            if a2a.clients.iter().any(|(_, token)| taken(token)) {
+                return Err(Error::Invalid(
+                    "A2A clients must not share a token with the server or a webhook".into(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -135,6 +152,7 @@ struct AppState {
     sockets: TaskTracker,
     embedder: Option<Arc<dyn ruza::retrieval::Embedder>>,
     providers: Option<Arc<tokio::sync::Mutex<providers::ProviderStore>>>,
+    a2a: Option<Arc<A2aConfig>>,
     #[cfg(feature = "otel")]
     otlp_endpoint: Option<String>,
 }
@@ -406,6 +424,7 @@ fn build_router(
         sockets,
         embedder: config.embedder,
         providers: config.providers,
+        a2a: config.a2a.map(Arc::new),
         #[cfg(feature = "otel")]
         otlp_endpoint: config.otlp_endpoint,
     };
@@ -563,6 +582,18 @@ fn build_router(
     {
         api = api.route("/v1/runs/{id}/trace/export", post(export_trace));
     }
+    if state.a2a.is_some() {
+        let rpc = post(a2a::rpc).layer(DefaultBodyLimit::max(MAX_RUN_BODY_BYTES));
+        api = api
+            .route("/.well-known/agent-card.json", get(a2a::first_card))
+            .route(
+                "/a2a/{agent}/.well-known/agent-card.json",
+                get(a2a::agent_card),
+            )
+            .route("/a2a/{agent}", rpc.clone())
+            // Some HTTP clients append a slash to the URL of the card.
+            .route("/a2a/{agent}/", rpc);
+    }
     #[cfg(feature = "mcp")]
     if let Some(mcp) = config.mcp {
         // Host and Origin are already validated by the outer layer; MCP sessions end together with shutdown.
@@ -595,6 +626,7 @@ fn build_router(
                     header::HeaderName::from_static("mcp-session-id"),
                     header::HeaderName::from_static("mcp-protocol-version"),
                     header::HeaderName::from_static("last-event-id"),
+                    header::HeaderName::from_static("a2a-version"),
                 ])
                 .expose_headers([header::HeaderName::from_static("mcp-session-id")]),
         );
@@ -1001,7 +1033,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-async fn authenticate(State(state): State<AppState>, request: Request, next: Next) -> Response {
+async fn authenticate(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     if state.token.is_none() {
         let safe_host = request
             .headers()
@@ -1063,6 +1095,26 @@ async fn authenticate(State(state): State<AppState>, request: Request, next: Nex
             return next.run(request).await;
         }
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":{"code":ErrorCode::Unauthorized,"message":"valid webhook token required"}}))).into_response();
+    }
+    if let Some(a2a) = &state.a2a {
+        match segments.as_slice() {
+            // Clients read the card to learn how to authenticate.
+            ["", ".well-known", "agent-card.json"]
+            | ["", "a2a", _, ".well-known", "agent-card.json"] => return next.run(request).await,
+            ["", "a2a", _] | ["", "a2a", _, ""] => {
+                let Some(client) = a2a.client(request.headers()) else {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::WWW_AUTHENTICATE, "Bearer")],
+                        Json(json!({"error":{"code":ErrorCode::Unauthorized,"message":"valid A2A client token required"}})),
+                    )
+                        .into_response();
+                };
+                request.extensions_mut().insert(client);
+                return next.run(request).await;
+            }
+            _ => {}
+        }
     }
     if let Some(token) = &state.token {
         if matches!(

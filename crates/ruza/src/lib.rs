@@ -122,6 +122,7 @@ pub mod processors;
 pub mod progress;
 mod registry;
 pub mod retrieval;
+mod run_query;
 mod runtime;
 mod schema;
 pub mod suspension;
@@ -153,6 +154,7 @@ pub use processors::{
     OutputStepToolCall,
 };
 pub use registry::{Catalog, CatalogDefinition, Registry, ToolContext, ToolDefinition};
+pub use run_query::{RunFilter, RunPage};
 pub use runtime::{BudgetUsage, MAX_AGENT_INPUT_BYTES, Runtime};
 /// The schema derive used by typed tools and workflow steps; derive with this version.
 pub use schemars;

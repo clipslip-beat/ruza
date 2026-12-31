@@ -523,6 +523,7 @@ is a typed client for all of it.
 | Model providers | `GET /v1/providers`, `PUT /v1/providers/{id}`, `GET /v1/model-sources` |
 | Webhooks | `POST /v1/hooks/{name}` (per-binding token) |
 | MCP | `/mcp` when MCP exports are configured |
+| A2A | `POST /a2a/{agent}` and `GET /a2a/{agent}/.well-known/agent-card.json` when [A2A](#agents-of-other-frameworks-over-a2a) is configured (per-client token; the card is public) |
 
 ## Running a server: `ruza serve`
 
@@ -557,6 +558,7 @@ ruza --server https://agents.example.com    # any ruza client; reads RUZA_TOKEN
 | `--background-workflow TOOL=WORKFLOW@VERSION`, `--background-agents FILE` | Tools that start background work ([SDK guide](#background-workflows-and-remote-agents)) |
 | `--observation-memory`, `--observation-model`, `--reflection-model` | Conversation notes for agents ([Memory](#memory)) |
 | `--mcp-workflow`, `--mcp-agent` | Expose definitions over MCP at `/mcp` |
+| `--a2a FILE` | Let agents of other frameworks call yours over A2A ([below](#agents-of-other-frameworks-over-a2a)) |
 | `--openai-embedding-model` | Embeddings for the document and retrieval endpoints |
 | `--otlp-endpoint` | Export traces to an OpenTelemetry collector |
 | `--iroh` and `--iroh-*`, `--agent-export`, `--agent-allow`, `--print-ticket` | [Peers over iroh](#peers-over-iroh) |
@@ -584,6 +586,37 @@ HTTP 202 acknowledges a durable inbox item. A busy thread queues it until it can
 Retrying the same event with the same input returns the original item; changing its input
 returns HTTP 409. An authorized API client can track the run through the thread inbox and
 `/v1/runs/{id}/events`. Configure any external result delivery separately.
+
+### Agents of other frameworks over A2A
+
+Agents built with other frameworks can give tasks to yours over
+[A2A](https://a2a-protocol.org) 1.0 (JSON-RPC and SSE streaming). Name the agents and the clients
+in a file and pass it with `--a2a a2a.json`; an embedded server sets `ServerConfig::a2a`.
+
+```json
+{
+  "public_url": "https://agents.example.com",
+  "agents": [
+    {
+      "id": "support", "version": "1", "name": "Support", "description": "Answers questions about orders.",
+      "budget": {"max_total_tokens": 50000}
+    }
+  ],
+  "clients": [{"name": "partner", "token_env": "PARTNER_A2A_TOKEN"}]
+}
+```
+
+Clients find the agent through its card at
+`https://agents.example.com/a2a/support/.well-known/agent-card.json`; the first agent's card is
+also at `/.well-known/agent-card.json`.
+
+- An A2A task is a run and a context is a thread, so tasks survive a restart and you see them under
+  `/v1`. The threads of a client belong to the resource `a2a:partner`.
+- Each client has its own token, which gives no access to `/v1`, and sees only its own tasks.
+- Clients cannot approve tool calls. The task reports `TASK_STATE_AUTH_REQUIRED` until you decide
+  through `/v1`. When a tool asks for input, the client answers it.
+- Not supported: push notifications, the gRPC and HTTP+JSON bindings, files other than images, and
+  context IDs made up by the client.
 
 ### Peers over iroh
 

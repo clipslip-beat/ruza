@@ -106,6 +106,10 @@ pub struct ServeArgs {
     /// Approval policy of the coding agent: on-request, auto-edit or full-auto.
     #[arg(long, default_value = "on-request")]
     pub approval: String,
+    /// Strict JSON file of agents offered to other agents over A2A at `/a2a/<agent>`, with the
+    /// clients that may call them.
+    #[arg(long)]
+    pub a2a: Option<PathBuf>,
     /// Workflow IDs exposed over MCP HTTP at `/mcp`; repeatable.
     #[cfg(feature = "mcp")]
     #[arg(long = "mcp-workflow")]
@@ -538,6 +542,23 @@ pub async fn run(args: ServeArgs) -> Result<(), BoxError> {
         }
         transport = Some(node);
     }
+    let a2a = match &args.a2a {
+        Some(path) => {
+            let file: A2aFile = serde_json::from_slice(&std::fs::read(path)?)
+                .map_err(|error| format!("invalid A2A configuration: {error}"))?;
+            for agent in &file.agents {
+                // Fail at startup, not at the first request of a client.
+                let reference = ruza::DefinitionRef {
+                    kind: ruza::DefinitionKind::Agent,
+                    id: agent.id.clone(),
+                    version: agent.version.clone(),
+                };
+                runtime.describe_agent(&reference).await?;
+            }
+            Some(file.into_config(|name| std::env::var(name).ok())?)
+        }
+        None => None,
+    };
     let config = ServerConfig {
         token,
         webhooks,
@@ -556,6 +577,7 @@ pub async fn run(args: ServeArgs) -> Result<(), BoxError> {
                 std::time::Duration::from_secs(30),
             )?)
         },
+        a2a,
         #[cfg(feature = "otel")]
         otlp_endpoint: args.otlp_endpoint,
     };
@@ -586,6 +608,40 @@ struct WebhookTarget {
     kind: ruza::TargetKind,
     id: String,
     version: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct A2aFile {
+    public_url: String,
+    agents: Vec<ruza_server::A2aAgent>,
+    #[serde(default)]
+    clients: Vec<A2aClient>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct A2aClient {
+    name: String,
+    token_env: String,
+}
+
+impl A2aFile {
+    fn into_config(
+        self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<ruza_server::A2aConfig, BoxError> {
+        let mut config = ruza_server::A2aConfig::new(self.public_url);
+        for agent in self.agents {
+            config = config.with_agent(agent);
+        }
+        for client in self.clients {
+            let token = lookup(&client.token_env)
+                .ok_or_else(|| format!("no A2A token in the variable {}", client.token_env))?;
+            config = config.with_client(client.name, token);
+        }
+        Ok(config)
+    }
 }
 
 fn parse_webhooks(
@@ -772,7 +828,7 @@ pub fn sample_registry() -> ruza::Result<Registry> {
 }
 
 #[cfg(test)]
-mod webhook_tests {
+mod config_tests {
     use super::*;
 
     fn parse(input: &str) -> Result<Vec<WebhookBinding>, BoxError> {
@@ -790,6 +846,28 @@ mod webhook_tests {
             );
             assert_eq!(parse(&input).unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn a2a_clients_take_their_tokens_from_the_environment() {
+        let parse = |input: &str| -> Result<ruza_server::A2aConfig, BoxError> {
+            serde_json::from_str::<A2aFile>(input)?
+                .into_config(|name| (name == "PARTNER").then(|| "secret".into()))
+        };
+        let file = |client: &str| {
+            format!(
+                r#"{{"public_url":"https://example.com","agents":[{{"id":"a","version":"1","description":"An agent.","budget":{{"max_total_tokens":10}}}}],"clients":[{client}]}}"#
+            )
+        };
+        let config = ServerConfig {
+            token: Some("host".into()),
+            a2a: Some(parse(&file(r#"{"name":"p","token_env":"PARTNER"}"#)).unwrap()),
+            ..ServerConfig::default()
+        };
+        config.validate().unwrap();
+        assert!(parse(&file(r#"{"name":"p","token_env":"MISSING"}"#)).is_err());
+        // A token written into the file itself is refused.
+        assert!(parse(&file(r#"{"name":"p","token":"secret"}"#)).is_err());
     }
 
     #[test]

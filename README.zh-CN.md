@@ -341,6 +341,7 @@ println!("{} input tokens, cost {:?}", usage.total.input_tokens, usage.total.cos
 | 模型提供方 | `GET /v1/providers`、`PUT /v1/providers/{id}`、`GET /v1/model-sources` |
 | Webhook | `POST /v1/hooks/{name}`（按绑定独立令牌） |
 | MCP | 配置 MCP 导出后挂载于 `/mcp` |
+| A2A | 配置 [A2A](#通过-a2a-接入其他框架的-agent) 后提供 `POST /a2a/{agent}` 与 `GET /a2a/{agent}/.well-known/agent-card.json`（按客户端独立令牌；Agent Card 公开访问） |
 
 ## 运行服务端：`ruza serve`
 
@@ -370,6 +371,7 @@ ruza --server https://agents.example.com    # any ruza client; reads RUZA_TOKEN
 | `--background-workflow TOOL=WORKFLOW@VERSION`、`--background-agents FILE` | 启动后台工作的工具（[SDK 指南](#后台工作流与远程-agent)） |
 | `--observation-memory`、`--observation-model`、`--reflection-model` | Agent 的对话笔记（[记忆](#记忆)） |
 | `--mcp-workflow`、`--mcp-agent` | 在 `/mcp` 通过 MCP 暴露定义 |
+| `--a2a FILE` | 允许其他框架的 Agent 通过 A2A 调用你的 Agent（[见下文](#通过-a2a-接入其他框架的-agent)） |
 | `--openai-embedding-model` | 用于文档与检索端点的向量嵌入模型 |
 | `--otlp-endpoint` | 将链路追踪导出到 OpenTelemetry 收集器 |
 | `--iroh` 及 `--iroh-*`、`--agent-export`、`--agent-allow`、`--print-ticket` | [基于 iroh 的对等网络](#基于-iroh-的对等网络) |
@@ -391,6 +393,30 @@ curl --fail-with-body -X POST http://127.0.0.1:4111/v1/hooks/build \
 ```
 
 HTTP 202 确认生成一条持久化收件箱条目。忙碌的线程会将其排队，直到可以运行为止。使用相同输入重试同一事件会返回原始条目；更改输入则返回 HTTP 409。已授权的 API 客户端可以通过线程收件箱和 `/v1/runs/{id}/events` 追踪该运行。任何外部结果投递都需单独配置。
+
+### 通过 A2A 接入其他框架的 Agent
+
+基于其他框架构建的 Agent 可以通过 [A2A](https://a2a-protocol.org) 1.0（JSON-RPC 与 SSE 流式传输）向你的 Agent 分派任务。在配置文件中声明要暴露的 Agent 与客户端列表，并通过 `--a2a a2a.json` 传入；嵌入式服务端则可设置 `ServerConfig::a2a`。
+
+```json
+{
+  "public_url": "https://agents.example.com",
+  "agents": [
+    {
+      "id": "support", "version": "1", "name": "Support", "description": "Answers questions about orders.",
+      "budget": {"max_total_tokens": 50000}
+    }
+  ],
+  "clients": [{"name": "partner", "token_env": "PARTNER_A2A_TOKEN"}]
+}
+```
+
+客户端可通过 `https://agents.example.com/a2a/support/.well-known/agent-card.json` 获取该 Agent 的 Agent Card；首个 Agent 的 Card 也会同时挂载于 `/.well-known/agent-card.json`。
+
+- 一个 A2A 任务对应一次运行，一个上下文对应一个线程，因此任务在重启后依然保留，且可在 `/v1` 下查看。客户端的线程归属于 `a2a:partner` 资源。
+- 每个客户端拥有独立令牌，该令牌无法访问 `/v1`，且只能看到自己的任务。
+- 客户端无法批准工具调用。在你在 `/v1` 做出审批决定前，任务会报告 `TASK_STATE_AUTH_REQUIRED` 状态。当工具请求输入时，则由客户端作答。
+- 暂不支持：推送通知、gRPC 与 HTTP+JSON 绑定、图片以外的文件，以及由客户端自行指定的上下文 ID。
 
 ### 基于 iroh 的对等网络
 

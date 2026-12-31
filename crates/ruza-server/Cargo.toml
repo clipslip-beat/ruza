@@ -18,6 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body = "1.1.0"
 chrono = "0.4"
 libc = "0.2"
@@ -26,6 +27,7 @@ uuid = { version = "1", features = ["v4"] }
 ruza = { version = "0.1.0-alpha.2", path = "../ruza" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
