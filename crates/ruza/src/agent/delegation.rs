@@ -7,6 +7,21 @@ pub(super) fn delegate_input_schema() -> serde_json::Value {
     serde_json::json!({"type":"object","properties":{"input":{"type":"string","minLength":1}},"required":["input"],"additionalProperties":false})
 }
 
+/// Longest task one delegation carries.
+pub(super) const MAX_TASK_BYTES: usize = 16 * 1024;
+
+/// What is wrong with the arguments of a delegation, in words the model can act on.
+pub(super) fn delegate_input_problem(input: &serde_json::Value) -> Option<String> {
+    let reasons = crate::schema::describe_mismatch(&delegate_input_schema(), input);
+    if !reasons.is_empty() {
+        return Some(reasons);
+    }
+    let bytes = input["input"].as_str().map_or(0, str::len);
+    (bytes > MAX_TASK_BYTES).then(|| {
+        format!("/input: the task has {bytes} bytes, at most {MAX_TASK_BYTES} are possible")
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallKind {
     Tool,

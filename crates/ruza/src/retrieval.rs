@@ -53,7 +53,39 @@ pub trait Embedder: Send + Sync {
     }
 }
 
-const MODEL_EMBED_BATCH_SIZE: usize = 64;
+/// What one embedding request may carry; providers limit both the number of texts and their tokens.
+const MAX_BATCH_TEXTS: usize = 64;
+const MAX_BATCH_BYTES: usize = 256 * 1024;
+
+/// Splits `texts`, in order, into requests of a size that providers accept. A text that is larger
+/// than that gets a request of its own.
+pub(crate) fn embedding_batches(mut texts: &[String]) -> impl Iterator<Item = &[String]> {
+    std::iter::from_fn(move || {
+        let mut bytes = 0;
+        let fitting = texts.iter().take(MAX_BATCH_TEXTS).take_while(|text| {
+            bytes += text.len();
+            bytes <= MAX_BATCH_BYTES
+        });
+        let count = fitting.count().max(1).min(texts.len());
+        let (batch, rest) = texts.split_at(count);
+        texts = rest;
+        (count > 0).then_some(batch)
+    })
+}
+
+/// Says what went wrong without repeating anything the provider sent.
+fn embedding_error(error: rig_core::error::ProviderError) -> Error {
+    use crate::ErrorCode;
+    let code = crate::agent::safe_provider_error(error).code();
+    let message = match code {
+        ErrorCode::ProviderAuth => "embedding provider authentication failed",
+        ErrorCode::ProviderQuota => "embedding provider quota or balance exceeded",
+        ErrorCode::ProviderRateLimit => "embedding provider rate limit exceeded",
+        ErrorCode::ProviderTimeout => "embedding provider request timed out",
+        _ => "embedding request failed",
+    };
+    Error::Provider { code, message }
+}
 
 /// Real embedding model; `id` uses `provider/model` (for example
 /// `openai/text-embedding-3-small`), and the same ID must always denote the same model and dimensions.
@@ -126,21 +158,18 @@ impl Embedder for ModelEmbedder {
                 .embed_text(text)
                 .await
                 .map(|e| e.vec)
-                .map_err(|_| Error::Internal("embedding request failed".into()))
+                .map_err(embedding_error)
         })
     }
     fn embed_batch<'a>(&'a self, texts: &'a [String]) -> EmbedBatchFuture<'a> {
         Box::pin(async move {
-            if texts.is_empty() {
-                return Ok(Vec::new());
-            }
             let mut vectors = Vec::with_capacity(texts.len());
-            for batch in texts.chunks(MODEL_EMBED_BATCH_SIZE) {
+            for batch in embedding_batches(texts) {
                 let response = self
                     .model
                     .call(batch.to_vec())
                     .await
-                    .map_err(|_| Error::Internal("embedding request failed".into()))?;
+                    .map_err(embedding_error)?;
                 if response.embeddings.len() != batch.len() {
                     return Err(Error::Internal("embedding batch count mismatch".into()));
                 }
@@ -624,6 +653,30 @@ pub(crate) async fn snapshot_in_tx(
         });
     }
     Ok(snapshots)
+}
+
+/// An embedding as it is stored: 32-bit little-endian floats, the format of the vector extension.
+pub(crate) fn encode_vector(vector: &[f64]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(vector.len() * size_of::<f32>());
+    for value in vector {
+        let value = *value as f32;
+        if !value.is_finite() {
+            return Err(Error::Invalid("invalid embedding value range".into()));
+        }
+        bytes.extend(value.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn decode_vector(bytes: &[u8]) -> Result<Vec<f64>> {
+    let (values, rest) = bytes.as_chunks();
+    if !rest.is_empty() {
+        return Err(Error::Conflict("stored embedding is corrupted".into()));
+    }
+    Ok(values
+        .iter()
+        .map(|value| f64::from(f32::from_le_bytes(*value)))
+        .collect())
 }
 
 fn validate_vector(vector: &[f64]) -> Result<()> {
@@ -1387,7 +1440,7 @@ impl Runtime {
                 .bind(version)
                 .bind(index as i64)
                 .bind(part)
-                .bind(serde_json::to_string(vector)?)
+                .bind(encode_vector(vector)?)
                 .execute(tx.db())
                 .await?;
             sqlx::query("INSERT INTO retrieval_fts(rowid,text) VALUES (?,?)")
@@ -1679,7 +1732,7 @@ impl Runtime {
         }
         // Cosine similarity is computed inside SQLite by the vector extension, so embeddings never
         // leave the database and only as many rows are read as it takes to fill `limit`.
-        let query_vector = serde_json::to_string(&vector)?;
+        let query_vector = encode_vector(&vector)?;
         let sql = format!(
             "SELECT c.source_id,c.version,c.chunk_index,c.text,d.metadata,1.0-vec_distance_cosine(c.embedding,?) AS score {CANDIDATES} ORDER BY score DESC,c.source_id,c.chunk_index"
         );
@@ -1787,7 +1840,7 @@ impl Runtime {
             ));
         }
         // Similarity is computed by the vector extension; embeddings are not read into memory.
-        let query_vector = serde_json::to_string(&query_vec)?;
+        let query_vector = encode_vector(&query_vec)?;
         let vec_rows = if query.source_versions.is_some() {
             sqlx::query(
                 "SELECT c.source_id,c.version,c.chunk_index,c.text,1.0-vec_distance_cosine(c.embedding,?),d.model,d.dimensions,d.metadata \

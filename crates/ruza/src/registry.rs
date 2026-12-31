@@ -131,7 +131,7 @@ pub struct ToolDefinition {
     pub strict: bool,
 }
 impl ToolDefinition {
-    /// Marks whether this tool performs only side-effect-free reads, allowing bounded concurrent execution when unguarded.
+    /// Marks whether this tool performs only side-effect-free reads; see [`Registry::set_tool_read_only`].
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
@@ -175,6 +175,28 @@ pub(crate) struct Tool {
     pub(crate) model_output_formatter: Option<Arc<ModelOutputFormatter>>,
 }
 impl Tool {
+    /// Runs the tool. An error that a read-only tool returns is a known failure, because the tool
+    /// changed nothing; after a panic or a timeout the outcome stays unknown.
+    pub(crate) fn run(
+        &self,
+        context: ToolContext,
+        input: Value,
+    ) -> futures::future::BoxFuture<'static, Result<Value>> {
+        let result = (self.handler)(context, input);
+        if !self.definition.read_only {
+            return result;
+        }
+        Box::pin(async move {
+            result.await.map_err(|error| match error {
+                Error::KnownToolFailure { .. } => error,
+                error => Error::KnownToolFailure {
+                    code: error.code(),
+                    message: error.to_string(),
+                    retryable: matches!(error, Error::Internal(_)),
+                },
+            })
+        })
+    }
     #[cfg(feature = "code-mode")]
     pub(crate) fn eligible_for_script(&self, resumable: bool) -> bool {
         self.execution == ToolExecution::External
@@ -199,6 +221,16 @@ impl Tool {
     }
     pub(crate) fn validate_input(&self, input: &Value) -> Result<()> {
         (self.input_validator)(input)
+    }
+    /// What is wrong with the arguments a model wrote, in words it can act on.
+    pub(crate) fn input_problem(&self, input: &Value) -> Option<String> {
+        let error = self.validate_input(input).err()?;
+        let reasons = crate::schema::describe_mismatch(&self.definition.input_schema, input);
+        Some(if reasons.is_empty() {
+            error.to_string()
+        } else {
+            reasons
+        })
     }
     pub(crate) fn validate_request_context(&self, context: &Value) -> Result<()> {
         if let Some(validator) = &self.request_context_validator {
@@ -1807,7 +1839,9 @@ impl Registry {
         }
         Ok(())
     }
-    /// Marks a registered tool version as read-only so unguarded calls can execute concurrently.
+    /// Marks a registered tool version as read-only: it changes nothing anywhere. Unguarded calls
+    /// can then execute concurrently, and any error the tool returns goes to the model with its
+    /// message instead of leaving the outcome unknown.
     pub fn set_tool_read_only(&mut self, id: &str, version: &str, read_only: bool) -> Result<()> {
         let tool = self
             .tool_versions

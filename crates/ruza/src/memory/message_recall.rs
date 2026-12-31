@@ -1,13 +1,24 @@
 use super::{WorkingMemoryTarget, recall};
-use crate::retrieval::{Embedder, RetrievalRef, RetrievalSnapshot};
+use crate::retrieval::{
+    Embedder, RetrievalRef, RetrievalSnapshot, decode_vector, embedding_batches, encode_vector,
+};
 use crate::{Error, Message, Result, Runtime, StartRun, Thread};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
 
+/// Text sent to the embedding model for a prompt or a message; longer text is represented by its
+/// beginning. People decide how much they write, so length must never make a thread unusable.
+const MAX_EMBEDDED_BYTES: usize = 16 * 1024;
+
 /// Automatic semantic recall policy for committed messages; `model_id` and `version` pin the index identity.
 /// Up to 1000 candidates, 100 hits, and 100,000 Unicode characters.
+///
+/// Of the `top_k` closest messages, those that do not fit are left out and counted in
+/// [`MessageRecallSnapshot::over_budget`]: `max_chars` limits their text, and together with working
+/// memory and other retrieved text they may take 16 KiB, encoded as JSON. Messages without text are
+/// never recalled.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessageRecallPolicy {
@@ -49,6 +60,9 @@ pub struct MessageRecallHit {
 pub struct MessageRecallSnapshot {
     pub policy: MessageRecallPolicy,
     pub hits: Vec<MessageRecallHit>,
+    /// Close messages left out because they did not fit.
+    #[serde(default)]
+    pub over_budget: usize,
 }
 pub(crate) struct PreparedRunRecall {
     document: Option<recall::PreparedSemanticRecall>,
@@ -65,11 +79,13 @@ pub(crate) async fn prepare_run_recall(
     runtime: &Runtime,
     request: &StartRun,
 ) -> Result<PreparedRunRecall> {
-    let query = request
-        .input
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| request.input.to_string());
+    let Some(query) = embedded_text(&request.input) else {
+        // Nothing to compare with, such as an image without words.
+        return Ok(PreparedRunRecall {
+            document: None,
+            message: None,
+        });
+    };
     let doc_fut = async {
         if let Some((policy, embedder)) = runtime.inner.registry.semantic_recall() {
             Ok::<_, Error>(Some(
@@ -92,6 +108,16 @@ pub(crate) async fn prepare_run_recall(
     Ok(PreparedRunRecall { document, message })
 }
 
+/// The text that stands for `content` in the index, or `None` when it has no words.
+fn embedded_text(content: &serde_json::Value) -> Option<String> {
+    let (mut text, images) = super::plain_text(content);
+    if text.trim().is_empty() || images > 0 && text.replace("[image]", "").trim().is_empty() {
+        return None;
+    }
+    text.truncate(text.floor_char_boundary(MAX_EMBEDDED_BYTES));
+    Some(text)
+}
+
 async fn prepare_messages(
     runtime: &Runtime,
     thread_id: &str,
@@ -103,11 +129,6 @@ async fn prepare_messages(
     if embedder.model_id() != policy.model_id {
         return Err(Error::Conflict(
             "message recall embedding model mismatch".into(),
-        ));
-    }
-    if query.trim().is_empty() || query.len() > 16 * 1024 {
-        return Err(Error::Invalid(
-            "message recall query must be 1-16384 bytes".into(),
         ));
     }
     // Auto-created new threads have no history; do not expand retrieval to other resources.
@@ -142,72 +163,49 @@ async fn prepare_messages(
     .await?;
     rows.reverse();
     let vector = recall::normalized(&embedder.embed(query).await?)?;
-    enum CandidateSlot {
-        Cached(Message, Vec<f64>),
-        Missing(Message, usize),
-    }
-    let mut slots = Vec::with_capacity(rows.len());
-    let mut missing_texts = Vec::new();
-    for row in rows {
-        let message: Message = crate::runtime::decode(row.get(0))?;
-        if !matches!(message.role.as_str(), "user" | "assistant") {
-            continue;
-        }
-        let cached: Option<String> = row.get(1);
-        if let Some(raw) = cached {
-            slots.push(CandidateSlot::Cached(message, serde_json::from_str(&raw)?));
-        } else {
-            let text = message
-                .content
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| message.content.to_string());
-            if text.len() > 100_000 {
-                return Err(Error::Invalid(
-                    "message to index cannot exceed 100000 bytes".into(),
-                ));
-            }
-            let idx = missing_texts.len();
-            missing_texts.push(text);
-            slots.push(CandidateSlot::Missing(message, idx));
-        }
-    }
-    let embedded_batch = if missing_texts.is_empty() {
-        Vec::new()
-    } else {
-        let batch = embedder.embed_batch(&missing_texts).await?;
-        if batch.len() != missing_texts.len() {
-            return Err(Error::Internal(
-                "message embedding batch count mismatch".into(),
-            ));
-        }
-        batch
-    };
-    let mut candidates = Vec::with_capacity(slots.len());
-    let mut indexed = Vec::with_capacity(embedded_batch.len());
-    for slot in slots {
-        let (message, raw_embedding) = match slot {
-            CandidateSlot::Cached(message, embedding) => (message, embedding),
-            CandidateSlot::Missing(message, idx) => {
-                let embedding = embedded_batch[idx].clone();
-                indexed.push((message.id.clone(), serde_json::to_string(&embedding)?));
-                (message, embedding)
-            }
-        };
-        let embedding = recall::normalized(&raw_embedding)?;
+    let usable = |embedding: &[f64]| {
+        let embedding = recall::normalized(embedding)?;
         if embedding.len() != vector.len() {
             return Err(Error::Conflict(
                 "message index embedding dimension mismatch".into(),
             ));
         }
-        candidates.push((message, embedding));
+        Ok(embedding)
+    };
+    let mut candidates = Vec::with_capacity(rows.len());
+    // Messages without an embedding yet: their place among the candidates, and the text to embed.
+    let mut missing = Vec::new();
+    let mut missing_texts = Vec::new();
+    for row in rows {
+        let message: Message = crate::runtime::decode(row.get(0))?;
+        if let Some(raw) = row.get::<Option<&[u8]>, _>(1) {
+            candidates.push((message, usable(&decode_vector(raw)?)?));
+        } else if let Some(text) = embedded_text(&message.content) {
+            missing.push(candidates.len());
+            missing_texts.push(text);
+            candidates.push((message, Vec::new()));
+        }
     }
-    // Publish indexes in a short transaction after network computation; never publish partial batches on failure.
-    if !indexed.is_empty() {
+    // Each batch is saved, whole, as soon as it arrives. A long thread that recalls for the first
+    // time needs many requests, and one that fails must not make the next attempt start over.
+    let mut missing = missing.into_iter();
+    for texts in embedding_batches(&missing_texts) {
+        let embeddings = embedder.embed_batch(texts).await?;
+        if embeddings.len() != texts.len() {
+            return Err(Error::Internal(
+                "message embedding batch count mismatch".into(),
+            ));
+        }
+        let mut indexed = Vec::with_capacity(embeddings.len());
+        for (raw, index) in embeddings.iter().zip(missing.by_ref()) {
+            let (message, embedding) = &mut candidates[index];
+            *embedding = usable(raw)?;
+            indexed.push((message.id.clone(), encode_vector(raw)?));
+        }
         let mut tx = runtime.write_tx().await?;
-        for (id, vector) in indexed {
+        for (id, embedding) in indexed {
             sqlx::query("INSERT INTO message_embeddings(message_id,model_id,policy_version,embedding) VALUES(?,?,?,?) ON CONFLICT DO NOTHING")
-                .bind(id).bind(&policy.model_id).bind(&policy.version).bind(vector).execute(tx.db()).await?;
+                .bind(id).bind(&policy.model_id).bind(&policy.version).bind(embedding).execute(tx.db()).await?;
         }
         tx.commit().await?;
     }
@@ -219,11 +217,13 @@ async fn prepare_messages(
 }
 
 /// Final admission transaction re-verifies message records and ownership, excluding messages already in the history window.
+/// Recalled messages take at most `max_bytes` once encoded, less what document recall uses.
 pub(crate) async fn freeze_run_recall(
     db: &mut sqlx::SqliteConnection,
     thread: &Thread,
     prepared: &PreparedRunRecall,
     history: &[Message],
+    max_bytes: usize,
 ) -> Result<(Vec<RetrievalSnapshot>, serde_json::Value)> {
     let mut retrieval = Vec::new();
     let document = if let Some(prepared) = &prepared.document {
@@ -261,10 +261,10 @@ pub(crate) async fn freeze_run_recall(
                 .total_cmp(&a.score)
                 .then_with(|| a.message.id.cmp(&b.message.id))
         });
-        let mut hits = Vec::with_capacity(prepared.policy.top_k.min(scored.len()));
+        let mut closest = Vec::with_capacity(prepared.policy.top_k.min(scored.len()));
         let batch_size = prepared.policy.top_k.max(1);
         for batch in scored.chunks(batch_size) {
-            if hits.len() >= prepared.policy.top_k {
+            if closest.len() >= prepared.policy.top_k {
                 break;
             }
             let placeholders = std::iter::repeat_n("?", batch.len())
@@ -286,7 +286,7 @@ pub(crate) async fn freeze_run_recall(
                 verified.insert(id, current);
             }
             for candidate in batch {
-                if hits.len() >= prepared.policy.top_k {
+                if closest.len() >= prepared.policy.top_k {
                     break;
                 }
                 let Some(current) = verified.get(&candidate.message.id) else {
@@ -295,7 +295,7 @@ pub(crate) async fn freeze_run_recall(
                 if current != candidate.message {
                     continue;
                 }
-                hits.push(MessageRecallHit {
+                closest.push(MessageRecallHit {
                     message: candidate.message.clone(),
                     model_id: prepared.policy.model_id.clone(),
                     index_version: prepared.policy.version.clone(),
@@ -303,21 +303,19 @@ pub(crate) async fn freeze_run_recall(
                 });
             }
         }
-        let mut chars = 0usize;
-        for hit in &hits {
-            let text = hit
-                .message
-                .content
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| hit.message.content.to_string());
-            chars += text.chars().count();
-            if chars > prepared.policy.max_chars {
-                return Err(Error::Invalid(
-                    "message recall body exceeds max_chars budget".into(),
-                ));
+        let mut remaining = prepared.policy.max_chars;
+        let mut remaining_bytes =
+            max_bytes.saturating_sub(crate::runtime::encode(&retrieval)?.len());
+        let mut over_budget = 0;
+        let mut hits = Vec::with_capacity(closest.len());
+        for mut hit in closest {
+            let (text, images) = super::plain_text(&hit.message.content);
+            if images > 0 {
+                // The snapshot records what the model was given, not another copy of the image.
+                hit.message.content = text.clone().into();
             }
-            retrieval.push(RetrievalSnapshot {
+            let chars = text.chars().count();
+            let entry = RetrievalSnapshot {
                 reference: RetrievalRef {
                     scope: super::MemoryScope {
                         resource_id: thread.resource_id.clone(),
@@ -330,11 +328,22 @@ pub(crate) async fn freeze_run_recall(
                 mode: "message".into(),
                 text,
                 metadata: Default::default(),
-            });
+            };
+            // One more for the comma between entries.
+            let bytes = crate::runtime::encode(&entry)?.len() + 1;
+            if chars > remaining || bytes > remaining_bytes {
+                over_budget += 1;
+                continue;
+            }
+            remaining -= chars;
+            remaining_bytes -= bytes;
+            retrieval.push(entry);
+            hits.push(hit);
         }
         Some(MessageRecallSnapshot {
             policy: prepared.policy.clone(),
             hits,
+            over_budget,
         })
     } else {
         None
@@ -384,13 +393,18 @@ mod tests {
             max_messages: 10,
         }
     }
-    async fn insert(runtime: &Runtime, thread: &Thread, id: &str, text: &str) -> Message {
+    async fn insert(
+        runtime: &Runtime,
+        thread: &Thread,
+        id: &str,
+        content: impl Into<serde_json::Value>,
+    ) -> Message {
         let message = Message {
             id: id.into(),
             thread_id: thread.id.clone(),
             run_id: format!("old-{id}"),
             role: "user".into(),
-            content: serde_json::json!(text),
+            content: content.into(),
             created_at: "2026-11-13T00:00:00Z".into(),
         };
         sqlx::query("INSERT INTO messages(id,thread_id,data) VALUES(?,?,?)")
@@ -442,6 +456,7 @@ mod tests {
                 message: Some(prepared),
             },
             &[window],
+            16 * 1024,
         )
         .await
         .unwrap();
@@ -469,6 +484,118 @@ mod tests {
             serde_json::json!("猫喜欢睡觉")
         );
         // Frozen content deserializes directly without registering or calling an embedding model.
+    }
+    /// Fails the request with the given number; records how many texts each request carried.
+    struct FlakyEmbedder {
+        fails: usize,
+        batches: std::sync::Mutex<Vec<usize>>,
+    }
+    impl Embedder for FlakyEmbedder {
+        fn model_id(&self) -> &str {
+            "test/message-v1"
+        }
+        fn embed<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<f64>>> + Send + 'a>> {
+            Box::pin(async { Ok(vec![1.0, 0.0]) })
+        }
+        fn embed_batch<'a>(
+            &'a self,
+            texts: &'a [String],
+        ) -> crate::retrieval::EmbedBatchFuture<'a> {
+            let mut batches = self.batches.lock().unwrap();
+            batches.push(texts.len());
+            let failed = batches.len() == self.fails;
+            Box::pin(async move {
+                if failed {
+                    return Err(Error::Internal("busy".into()));
+                }
+                Ok(vec![vec![0.0, 1.0]; texts.len()])
+            })
+        }
+    }
+    #[tokio::test]
+    async fn a_failed_request_does_not_lose_the_embeddings_already_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open(dir.path().join("db.sqlite"), Registry::new())
+            .await
+            .unwrap();
+        let thread = runtime.create_thread(None, None).await.unwrap();
+        for index in 0..150 {
+            insert(&runtime, &thread, &format!("m-{index:03}"), "hello").await;
+        }
+        let mut policy = policy(WorkingMemoryTarget::Thread);
+        policy.max_messages = 1000;
+        let embedder = FlakyEmbedder {
+            fails: 3,
+            batches: Default::default(),
+        };
+        let prepare = || prepare_messages(&runtime, &thread.id, &policy, &embedder, "hi");
+        assert!(prepare().await.is_err());
+        let prepared = prepare().await.unwrap();
+        assert_eq!(*embedder.batches.lock().unwrap(), [64, 64, 22, 22]);
+        let ids: Vec<_> = prepared
+            .candidates
+            .iter()
+            .map(|(message, embedding)| {
+                assert_eq!(embedding, &[0.0, 1.0]);
+                message.id.clone()
+            })
+            .collect();
+        assert_eq!(ids.len(), 150);
+        assert!(ids.is_sorted(), "{ids:?}");
+    }
+    #[tokio::test]
+    async fn close_messages_that_do_not_fit_are_left_out_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open(dir.path().join("db.sqlite"), Registry::new())
+            .await
+            .unwrap();
+        let thread = runtime.create_thread(None, None).await.unwrap();
+        insert(&runtime, &thread, "a-long", "猫".repeat(101)).await;
+        insert(&runtime, &thread, "b-short", "猫喜欢睡觉").await;
+        let picture = serde_json::json!([
+            {"type": "text", "text": "猫"},
+            {"type": "image", "data": "QUJD".repeat(1_000), "media_type": "image/png"},
+        ]);
+        insert(&runtime, &thread, "b-picture", picture).await;
+        insert(&runtime, &thread, "c-blank", " ").await;
+        insert(&runtime, &thread, "d-other", "狗").await;
+        let embedder = CountingEmbedder(AtomicUsize::new(0));
+        let mut policy = policy(WorkingMemoryTarget::Thread);
+        policy.top_k = 3;
+        let prepared = prepare_messages(&runtime, &thread.id, &policy, &embedder, "猫")
+            .await
+            .unwrap();
+        assert_eq!(prepared.candidates.len(), 4, "a blank message has no index");
+        let prepared = PreparedRunRecall {
+            document: None,
+            message: Some(prepared),
+        };
+        let mut tx = runtime.write_tx().await.unwrap();
+        let (retrieval, audit) = freeze_run_recall(tx.db(), &thread, &prepared, &[], 16 * 1024)
+            .await
+            .unwrap();
+        // The three closest are the cat messages; the dog does not take the place of the long one.
+        let snapshot: MessageRecallSnapshot =
+            serde_json::from_value(audit["message"].clone()).unwrap();
+        assert_eq!(snapshot.over_budget, 1);
+        let hits: Vec<_> = snapshot
+            .hits
+            .iter()
+            .map(|hit| (hit.message.id.as_str(), hit.message.content.as_str()))
+            .collect();
+        // Neither the model nor the snapshot gets a copy of the image data.
+        assert_eq!(
+            hits,
+            [
+                ("b-picture", Some("猫\n[image]")),
+                ("b-short", Some("猫喜欢睡觉"))
+            ]
+        );
+        let texts: Vec<_> = retrieval.iter().map(|entry| entry.text.as_str()).collect();
+        assert_eq!(texts, ["猫\n[image]", "猫喜欢睡觉"]);
     }
     #[tokio::test]
     async fn message_recall_checks_thread_scope_limits_and_mutated_original() {
@@ -500,6 +627,7 @@ mod tests {
                 message: Some(prepared),
             },
             &[],
+            16 * 1024,
         )
         .await
         .unwrap();

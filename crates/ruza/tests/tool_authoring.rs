@@ -2,8 +2,8 @@
 #[path = "support/workspace.rs"]
 mod workspace_support;
 use ruza::{
-    AgentDefinition, AgentModel, Registry, RunStatus, Runtime, ScriptedTurn, StartRun, Target,
-    TargetKind, ToolDefinition, Workflow, WorkflowNode,
+    AgentDefinition, AgentModel, Error, EventKind, Registry, RunStatus, Runtime, ScriptedTurn,
+    StartRun, Target, TargetKind, ToolDefinition, Workflow, WorkflowNode,
 };
 use serde_json::{Value, json};
 use std::{
@@ -215,5 +215,73 @@ async fn approved_context_and_metadata_survive_cold_reopen_and_cannot_drift() {
             .unwrap();
         let result = Runtime::open(&path, changed_registry).await;
         assert!(matches!(result, Err(ruza::Error::Conflict(_))));
+    }
+}
+
+/// Only a failure whose effects are known reaches the model and lets the run go on: one the tool
+/// vouches for, or any error that a tool which changes nothing returns.
+#[tokio::test]
+async fn an_error_reaches_the_model_only_when_its_effects_are_known() {
+    let vouched: fn() -> Error = || Error::tool_failure("no order 7");
+    let lost: fn() -> Error = || Error::Internal("connection lost".into());
+    let panics: fn() -> Error = || panic!("out of bounds");
+    for (read_only, error, known) in [
+        (false, vouched, Some(("tool_failure", "no order 7"))),
+        (true, vouched, Some(("tool_failure", "no order 7"))),
+        (false, lost, None),
+        (true, lost, Some(("internal", "connection lost"))),
+        (true, panics, None),
+    ] {
+        let mut registry = Registry::new();
+        registry
+            .register_tool::<Value, Value, _>("cancel_order", "1", false, move |_, _| Err(error()))
+            .unwrap();
+        registry
+            .set_tool_read_only("cancel_order", "1", read_only)
+            .unwrap();
+        registry
+            .register_agent(
+                AgentDefinition::new(
+                    "agent",
+                    "1",
+                    AgentModel::Scripted {
+                        turns: vec![
+                            ScriptedTurn::tool_call("call", "cancel_order", json!({})),
+                            ScriptedTurn::text("there is no such order"),
+                        ],
+                    },
+                )
+                .with_tools(["cancel_order"]),
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open(dir.path().join("db"), registry)
+            .await
+            .unwrap();
+        let thread = runtime.create_thread(None, None).await.unwrap();
+        let run = runtime
+            .generate_agent(StartRun::new(
+                "request",
+                &thread.id,
+                Target::new(TargetKind::Agent, "agent"),
+                json!("cancel order 7"),
+            ))
+            .await
+            .unwrap();
+        let expected = match known {
+            Some(_) => RunStatus::Success,
+            None => RunStatus::OutcomeUnknown,
+        };
+        assert_eq!(run.status, expected, "{run:?}");
+        let events = runtime.events(&run.id, 0, 100).await.unwrap().events;
+        let failure = events
+            .iter()
+            .find(|event| event.kind() == Some(EventKind::ToolError));
+        let failure = failure.map(|event| {
+            let text = |field: &str| event.payload[field].as_str().unwrap().to_owned();
+            (text("code"), text("error"))
+        });
+        let known = known.map(|(code, message)| (code.to_owned(), message.to_owned()));
+        assert_eq!(failure, known);
     }
 }

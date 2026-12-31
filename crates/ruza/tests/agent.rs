@@ -227,7 +227,7 @@ async fn duplicate_call_ids_in_one_turn_are_rejected_before_effects() {
 }
 
 #[tokio::test]
-async fn scripted_model_cannot_invoke_unlisted_tool() {
+async fn a_call_to_an_unlisted_tool_never_runs_and_the_model_can_go_on() {
     let dir = tempfile::tempdir().unwrap();
     let count = Arc::new(AtomicUsize::new(0));
     let effects = count.clone();
@@ -246,7 +246,10 @@ async fn scripted_model_cannot_invoke_unlisted_tool() {
             id: "limited".into(),
             version: "1".into(),
             model: AgentModel::Scripted {
-                turns: vec![turn(vec![call("unauthorized", "second")])],
+                turns: vec![
+                    turn(vec![call("unauthorized", "second")]),
+                    ScriptedTurn::text("sorry"),
+                ],
             },
             instructions: String::new(),
             tools: vec!["first".into()],
@@ -294,13 +297,14 @@ async fn scripted_model_cannot_invoke_unlisted_tool() {
         .unwrap();
     for _ in 0..5000 {
         let run = runtime.get_run(&run.id).await.unwrap();
-        if run.status == RunStatus::Failed {
+        if run.status == RunStatus::Success {
+            assert_eq!(run.output, Some(json!("sorry")));
             assert_eq!(count.load(Ordering::SeqCst), 0);
             return;
         }
         tokio::task::yield_now().await;
     }
-    panic!("unauthorized call was not rejected");
+    panic!("the run did not go on after the refused call");
 }
 
 #[derive(serde::Deserialize)]

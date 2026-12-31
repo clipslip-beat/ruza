@@ -37,6 +37,9 @@ pub(super) struct ReviewState {
     pub turn: usize,
     pub request_number: usize,
     pub candidate: ModelTurn,
+    /// The model that answered; absent in checkpoints written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub next_processor: usize,
     pub revision: u64,
 }
@@ -211,7 +214,7 @@ impl crate::Runtime {
             }
             Self::save(tx, run, crate::EventKind::StepFinish,
                 json!({"turn":review.turn,"attempt_id":review.attempt_id,"message_id":review.message_id,
-                    "usage":review.candidate.usage,"finish_reason":super::public_finish_reason(review.candidate.finish_reason.as_ref()),
+                    "model":review.model,"usage":review.candidate.usage,"finish_reason":super::public_finish_reason(review.candidate.finish_reason.as_ref()),
                     "node_instance_id":node_id,"decision":"stopped","request_number":review.request_number,
                     "retry_count":retry_count})).await?;
         }
@@ -258,7 +261,7 @@ impl crate::Runtime {
             .await?;
         Self::save(&mut tx, run, crate::EventKind::StepFinish,
             json!({"turn":review.turn,"attempt_id":review.attempt_id,"message_id":review.message_id,
-                "usage":review.candidate.usage,"finish_reason":super::public_finish_reason(review.candidate.finish_reason.as_ref()),
+                "model":review.model,"usage":review.candidate.usage,"finish_reason":super::public_finish_reason(review.candidate.finish_reason.as_ref()),
                 "node_instance_id":node_id,"decision":"terminated","request_number":review.request_number,
                 "retry_count":checkpoint.guardrail.as_ref().map_or(0, |state| state.retry_count)})).await?;
         Self::record_guardrail_stop_in_tx(&mut tx, run, &reference.id, true).await?;
@@ -477,6 +480,7 @@ impl crate::Runtime {
         let mut terminal = None;
         let mut accepted = false;
         let mut finished = true;
+        let mut refused_calls = Vec::new();
         let phase;
         match decision.expect("review cancellation already handled") {
             Ok(OutputStepDecision::Accept) if review.next_processor + 1 < references.len() => {
@@ -497,16 +501,8 @@ impl crate::Runtime {
             }
             Ok(OutputStepDecision::Accept) => {
                 let mut next = checkpoint.state.clone();
-                let outcome = next.model_response(review.candidate.clone());
-                if outcome.is_err()
-                    || matches!(
-                        outcome,
-                        Ok(rig_agent::run::ModelTurnOutcome::NeedsResolution(_))
-                    )
-                {
-                    terminal = Some(TerminationKind::ExecutionFailure);
-                    phase = "terminated";
-                } else {
+                if let Ok(refused) = super::accept_turn(&mut next, review.candidate.clone()) {
+                    refused_calls = refused;
                     checkpoint.state = next;
                     let state = checkpoint
                         .guardrail
@@ -516,6 +512,9 @@ impl crate::Runtime {
                     state.retry_count = 0;
                     accepted = true;
                     phase = "accept";
+                } else {
+                    terminal = Some(TerminationKind::ExecutionFailure);
+                    phase = "terminated";
                 }
             }
             Ok(OutputStepDecision::Retry { feedback }) => {
@@ -607,8 +606,17 @@ impl crate::Runtime {
             }
             Self::save(&mut tx, &mut run, crate::EventKind::StepFinish,
                 json!({"turn":review.turn,"attempt_id":review.attempt_id,"message_id":review.message_id,
-                    "usage":review.candidate.usage,"finish_reason":super::public_finish_reason(review.candidate.finish_reason.as_ref()),
+                    "model":review.model,"usage":review.candidate.usage,"finish_reason":super::public_finish_reason(review.candidate.finish_reason.as_ref()),
                     "node_instance_id":node_id,"decision":phase,"request_number":review.request_number,"retry_count":retry_count})).await?;
+            for refused in refused_calls {
+                Self::save(
+                    &mut tx,
+                    &mut run,
+                    crate::EventKind::RuzaToolInvalid,
+                    refused,
+                )
+                .await?;
+            }
             sqlx::query(
                 "DELETE FROM agent_attempts WHERE node_instance_id=? AND run_id=? AND attempt_id=?",
             )
@@ -890,6 +898,7 @@ mod tests {
                     turn: 1,
                     request_number: 1,
                     candidate,
+                    model: Some("test/model".into()),
                     next_processor: 1,
                     revision: 7,
                 })),

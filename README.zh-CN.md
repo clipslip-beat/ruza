@@ -129,6 +129,7 @@ let run = runtime
 ### 运行、事件与恢复
 
 - **线程（thread）** 是一段对话；**运行（run）** 在线程上执行一个目标（Agent、工作流或单个工具）。`Runtime::start` 会持久化准入一次运行并立即返回；`generate_agent` 和 `stream_agent` 则等待或流式输出一次 Agent 运行。
+- Agent 的输入可以是字符串，对于支持图片输入的模型，也可以是片段数组：`[{"type": "text", "text": "这是什么？"}, {"type": "image", "media_type": "image/png", "data": "<base64>"}]`。图片支持 `data`、`url` 或 `file_id`，具体取决于提供方 API 的要求。单次输入最大支持 4 MiB，通过 `/v1` 调用时同样适用。
 - `request_id` 使启动具备幂等性：相同的 ID 与请求会返回原始运行，相同 ID 但请求不同则返回冲突。重试时请保留它。
 - `Runtime::events(run_id, after, limit)` 分页读取持久化事件日志；`subscribe` 与 `watch_run` 会通知你新的提交。从游标重连绝不会重新执行任何内容。
 - 运行状态分为 `waiting`、`running`、`suspended`（等待审批或输入）、`outcome_unknown` 或终态（`success`、`failed`、`canceled`、`tripwire`）。`Runtime::cancel` 可停止运行；`shutdown` 会在退出前排空正在进行的工作。
@@ -147,8 +148,12 @@ runtime.approve_tool_call(&run.id, &call_id).await?;
 runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into())).await?;
 ```
 
+- 若参数不符合工具的 Schema，会将原因退回给模型以便重新调用；工具不会执行，也不会请求人工审批。
+- 若调用了 Agent 没有的工具，同样会退回给模型；该次回复中的所有调用都不会执行。若模型持续出错，运行将在达到步数上限时结束。
 - 待审批项列在 `Run::pending_approvals` 中，也可通过 `Runtime::list_approvals` 获取。已批准的调用会使用所存储的参数和精确的工具版本执行一次。
-- 工具可以通过 `ToolSuspension` / `SuspendPayload` 暂停自身并等待外部输入，也可以返回 `Error::KnownToolFailure` 来报告模型可见的预期失败。
+- 当工具失败但清楚当前状态时，返回 `Error::tool_failure("没有这个订单")`：模型会读取该消息并继续执行；若返回其他任何错误，运行时无法判断工具此前做了什么，该调用会变为 `outcome_unknown`，运行随之停下并等待 `Runtime::resolve`。
+- 对不改动任何内容的工具，可用 `Registry::set_tool_read_only` 标记为只读。它返回的任何错误都会交给模型，因此消息中不要包含密钥；运行在读取途中被停止时，也不会留下需要核对的调用。若工具发生 panic，或进程在工具运行时退出，该调用仍会保持 `outcome_unknown`。
+- 工具可以通过 `ToolSuspension` / `SuspendPayload` 暂停自身并等待外部输入。
 - `Runtime::invoke_tool` 无需 Agent 即可通过同一账本运行单个工具。
 - `ruza_tools::register` 或 `register_with` 可将编程 Agent 的文件、编辑、shell 和网页工具（连同沙箱与审批策略）添加到你自己的 Agent 中；`ruza_tools::skills`（`discover`、`instructions`、`register`）则为其提供技能支持。
 
@@ -170,7 +175,7 @@ runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into
 | `with_delegates` | 允许 Agent 将任务委派给子 Agent（`Registry::local_delegate_binding`，或通过 iroh 委派给远程节点） |
 
 - `AgentModel::router("provider/model")` 使用与 CLI 相同的提供方；`AgentModel::Scripted` 在测试中重放固定回合。
-- 预算：`Runtime::start_with_budget`（或 `POST /v1/runs` 上的 `budget`）为当前运行及其委派的所有内容限制模型调用次数、工具调用次数、token 数和子运行数。
+- 预算：`Runtime::start_with_budget`（或 `POST /v1/runs` 上的 `budget`）为当前运行及其委派的所有内容限制模型调用次数、工具调用次数、token 数、子运行数以及估算费用。费用上限 `max_cost_micro_usd` 的单位为百万分之一美元（`500000` 即 0.50 美元），并在每次模型调用前检查，因此刚好超出上限的那次调用仍会完成。一旦有调用没有已知价格，就不再发起新的模型调用。
 - `Registry::register_agent_selector` 根据私有请求上下文为每次请求选择模型和工具子集；该选择在运行准入时冻结。
 - 处理器通过 `Registry::processors_mut()` / `register_processor` 注册，包括处理提供方故障的 `ApiError` 处理器和用于流式文本的 `register_output_stream`。
 - 内置处理器（`Registry::register_builtin_processors`）：`ruza.unicode_normalize` 会将文本折叠为 NFKC 规范形式，并剥离可能隐藏指令的零宽字符和双向控制字符；`ruza.redact` 会替换或拦截电子邮箱、电话号码、通过 Luhn 校验的银行卡号、IPv4 地址、常见 API Key、私钥以及自定义模式。在 `with_tool_result_processors` 中请使用对应的 `.tool_result` 变体。
@@ -182,6 +187,7 @@ runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into
 
 - **Token 计数。** `ruza::count_tokens` 使用 `o200k_base` 编码作为与提供方无关的估算基准。在同一次运行中，估算值会根据提供方为上一次请求实际报告的输入 token 数进行缩放校准。
 - **单次请求预算。** 可在 `AgentDefinition::with_context_budget` 或 `AgentConfig` 的 `context_budget` 字段上配置 `ContextBudget::new(max_input_tokens)`（默认阈值：达到 80% 时触发，裁剪至 50%）。系统会优先省略较早的工具输出；若仍超出预算，则会略去最早的对话回合及成组的工具交互，并在指令中予以说明。裁剪后的请求会随模型尝试一并写入检查点，因此恢复时会原样发送之前发出的内容；同时省略边界绝不会回退，从而保持请求前缀稳定以利于提示词缓存。当 Agent 配置了工具或线程中存在较早的消息时，发往 `anthropic/…` 模型的请求会将该前缀标记为可缓存。每个 `step-start` 事件都会携带一个 `context` 对象，记录当前估算值及被裁剪的内容。
+- **历史中的图片。** 无论数据体积多大，较早的图片在历史窗口中一律按 6 400 个字符计算，且单个窗口最多承载 4 MiB 的图片数据。摘要、标题和召回都会将其读作 `[image]`。
 - **对话压缩。** `Registry::set_conversation_compaction(ConversationCompactionConfig::new(model_ref))` 会在未摘要历史达到 `compact_at_tokens`（默认 48 000）时，使用已注册的模型源为线程中较早的部分生成摘要，并逐字保留最近的消息。摘要是带有 `summary` 角色的线程消息；每份新摘要都会折叠并入前一份摘要，后续运行会收到最新摘要及其之后的消息，从而确保每条消息都精确送达模型一次。压缩任务在后台运行，支持跨重启恢复，若有另一份摘要先行落地则会丢弃当前任务。`Runtime::compact_thread`（或 `POST /v1/threads/{id}/compact`）支持按需触发摘要。
 
 ### 工作流
@@ -206,7 +212,7 @@ registry.register_workflow(Workflow::new("triage", "1", N::sequence("root", vec!
 - **工作记忆**：按线程或资源（例如某个用户）存储的文本，通过 `Runtime::get_working_memory` / `update_working_memory` 使用比较并交换修订号进行更新，或者由模型通过 `Registry::register_working_memory_tool`（工具 `ruza_memory_update`）更新。
 - **观测笔记**：`Registry::set_observation_memory` 从每次成功的 Agent 运行中保存简短笔记，并提供给同一线程的后续运行。`set_semantic_observation_memory` 则改由模型来撰写这些笔记；设置 `scope: ObservationScope::Resource` 后，笔记会跟随资源（例如某个用户）跨越其所有线程。宿主可使用 `add_observation`、`list_observations` 和 `prune_observations` 管理笔记。
 - **标题**：`Registry::set_thread_titles(ThreadTitleConfig::new(model_ref))` 会在线程完成首个成功回合后为其生成标题。仅占位标题会被替换；人工设置的标题会保留。
-- **召回**：`register_message_recall` 和 `register_semantic_recall` 按相似度检索早期的消息或文档，并在运行准入时冻结命中结果。
+- **召回**：`register_message_recall` 和 `register_semantic_recall` 按相似度检索早期的消息或文档，并在运行准入时冻结命中结果。消息召回会比对每条消息的前 16 KiB。放不下的命中结果会被略去：命中文本长度受策略 `max_chars` 限制，且单次运行中记忆与检索文本合计最多占用 16 KiB。
 
 ### 检索
 
@@ -277,6 +283,17 @@ let mut events = client.socket(&run.id, 0).await?;           // resume later fro
 
 `Runtime::trace`（以及 `GET /v1/runs/{id}/trace`）返回一次运行的 span：模型调用、工具和嵌套运行。启用 `otel` 特性后，`ServerConfig::otlp_endpoint`（或 `serve --otlp-endpoint`）会通过 OTLP/HTTP 将它们导出到 OpenTelemetry 收集器。
 
+`Runtime::get_run_usage`（以及 `GET /v1/runs/{id}/usage`）返回一次运行的资源用量，分别按总计、按模型和按运行统计：模型调用次数、输入 token（含缓存部分）、输出 token 以及美元费用。它直接读取已存储的事件，因此在运行过程中、重启之后以及未设置预算时都能正常工作。
+
+- 同一台机器上的委派运行和后台运行均会统计在内；委派到其他机器的运行则仅在 `remote_children` 中计入数量。
+- 费用在提供方上报时直接采用其数值，否则按公开目录价估算（即便使用了自定义 base URL 亦然）。该费用并非实际账单。
+- 缺失数据会单独计数，不会当作零处理：`unreported_calls` 表示缺少 token 计数的调用，`unpriced_calls` 表示没有已知价格或仅有部分价格的调用。若所有调用均无已知价格，则 `cost_usd` 为 null。
+
+```rust
+let usage = runtime.get_run_usage(&run.id).await?;
+println!("{} input tokens, cost {:?}", usage.total.input_tokens, usage.total.cost_usd);
+```
+
 ### SDK Cargo 特性
 
 | Crate | 特性 | 启用内容 |
@@ -316,7 +333,7 @@ let mut events = client.socket(&run.id, 0).await?;           // resume later fro
 | 文档与搜索 | `GET,POST /v1/{threads,resources}/{id}/documents`、`DELETE …/documents/{source_id}`、`POST /v1/{threads,resources}/{id}/retrieval/search` |
 | 评估 | `GET /v1/datasets`、`POST /v1/datasets/{id}/versions`、`GET /v1/datasets/{id}/versions/{version}`、`GET,POST /v1/experiments`、`GET /v1/experiments/{id}`、`POST …/cancel`、`…/resume`、`GET /v1/experiments/compare` |
 | 评分 | `GET,POST /v1/runs/{id}/scores`、`POST /v1/runs/{id}/scores/exact` |
-| 链路追踪 | `GET /v1/runs/{id}/trace`、`POST /v1/runs/{id}/trace/export` |
+| 链路追踪与用量 | `GET /v1/runs/{id}/trace`、`POST /v1/runs/{id}/trace/export`、`GET /v1/runs/{id}/usage` |
 | Agent 配置 | `GET,PUT /v1/config/agents/{id}/draft`、`POST …/publish`、`POST …/preview` |
 | 模型提供方 | `GET /v1/providers`、`PUT /v1/providers/{id}`、`GET /v1/model-sources` |
 | Webhook | `POST /v1/hooks/{name}`（按绑定独立令牌） |
@@ -721,11 +738,14 @@ ruza exec "list the public functions in src/lib.rs"             # reply on stdou
 cat task.md | ruza exec                                         # read prompt from stdin
 ruza exec --auto-edit "fix compiler warnings in src/"           # allow file edits without prompting
 ruza exec --full-auto --timeout 300 "run tests and fix bugs"    # non-interactive run with a 300 s timeout
+ruza exec --max-cost 0.50 "review the last commit"              # start no further model call after $0.50
 ruza exec --json "run the tests" > events.jsonl                 # stream every durable run event as JSONL
 ruza exec --session thr_0193… "now add unit tests for edge cases"
 ```
 
 当 stdin 为终端时，`exec` 会提示审批，否则直接拒绝。按 `Ctrl+C` 会在退出前请求优雅取消运行；仅当运行成功时才返回退出码 `0`。
+
+运行结束时，stderr 会输出一行本次运行的资源用量，例如 `usage: 2 model calls · 200 in (180 cached) · 6 out · ~$0.0002`。该费用为按公开目录价计算的估算费用；其后若带有 `+`，表示存在缺少完整价格的调用。`--max-cost` 采用同样的价格：刚好超出上限的那次模型调用仍会完成，而没有已知价格的模型会在首次调用后停止。
 
 ## Crates
 

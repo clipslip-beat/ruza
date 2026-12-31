@@ -264,6 +264,25 @@ where
         .unwrap();
     assert_eq!(trace["run_id"], id);
     assert!(!trace["spans"].as_array().unwrap().is_empty());
+    let usage: Value = client
+        .get(format!("{base}/v1/runs/{id}/usage"))
+        .bearer_auth("secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(usage["run_id"], id);
+    assert_eq!(usage["runs"][0]["run_id"], id);
+    assert_eq!(usage["total"]["cost_usd"], Value::Null);
+    let missing = client
+        .get(format!("{base}/v1/runs/missing/usage"))
+        .bearer_auth("secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
     #[cfg(feature = "otel")]
     assert_eq!(
         client

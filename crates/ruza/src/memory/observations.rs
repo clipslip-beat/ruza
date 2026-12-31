@@ -56,11 +56,9 @@ impl ObservationMemoryConfig {
 }
 
 fn excerpt(value: &serde_json::Value, limit: usize) -> String {
-    let text = value
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| value.to_string());
-    text.chars()
+    super::plain_text(value)
+        .0
+        .chars()
         .filter(|ch| !ch.is_control())
         .take(limit)
         .collect()

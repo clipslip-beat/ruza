@@ -350,7 +350,7 @@ async fn caught_host_uncertainty_and_cancellation_cannot_become_success() {
                     if cancel {
                         std::future::pending::<()>().await;
                     }
-                    Err(ruza::Error::Internal("read outcome was lost".into()))
+                    panic!("read outcome was lost")
                 }
             })
             .unwrap();
@@ -402,6 +402,43 @@ async fn caught_host_uncertainty_and_cancellation_cannot_become_success() {
         );
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_script_can_catch_the_error_of_a_read_only_tool() {
+    let fixture = fixture::Fixture::start(
+        "try { await tools.call('read', {}); } catch (_) { return {fallback:true}; }",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = Registry::new();
+    registry.register_code_mode("execute_js", "1").unwrap();
+    registry
+        .register_tool::<Value, Value, _>("read", "1", false, |_, _| {
+            Err(ruza::Error::Internal("connection lost".into()))
+        })
+        .unwrap();
+    registry.set_tool_read_only("read", "1", true).unwrap();
+    registry
+        .register_agent(
+            AgentDefinition::new("programmer", "1", fixture::model(&fixture.base))
+                .with_tools(["execute_js", "read"]),
+        )
+        .unwrap();
+    let runtime = Runtime::open(dir.path().join("db"), registry)
+        .await
+        .unwrap();
+    let run = runtime.start(request(&runtime).await).await.unwrap();
+    let done = settled(&runtime, &run.id).await;
+    assert_eq!(done.status, RunStatus::Success, "{done:?}");
+    let calls = runtime.list_code_mode_calls(&run.id, None).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&calls[0].status).unwrap(),
+        json!("failed")
+    );
+    assert_eq!(fixture.requests.lock().unwrap().len(), 2);
+    runtime.shutdown(Duration::from_secs(5)).await.unwrap();
 }
 
 #[tokio::test]

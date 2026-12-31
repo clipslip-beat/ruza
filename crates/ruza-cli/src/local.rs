@@ -1051,11 +1051,11 @@ mod tests {
             .unwrap()
         }
 
-        async fn tool_results(runtime: &Runtime, run_id: &str) -> usize {
+        async fn count(runtime: &Runtime, run_id: &str, event_type: &str) -> usize {
             let page = runtime.events(run_id, 0, 500).await.unwrap();
             page.events
                 .iter()
-                .filter(|event| event.event_type == "tool-result")
+                .filter(|event| event.event_type == event_type)
                 .count()
         }
 
@@ -1092,7 +1092,7 @@ mod tests {
             .unwrap();
         let ordinary = finish(&runtime, &ordinary.id).await;
         assert_eq!(ordinary.status, RunStatus::Success, "{ordinary:?}");
-        assert_eq!(tool_results(&runtime, &ordinary.id).await, 1);
+        assert_eq!(count(&runtime, &ordinary.id, "tool-result").await, 1);
 
         let summary_thread = runtime.create_thread(None, None).await.unwrap();
         let summary = runtime
@@ -1110,8 +1110,11 @@ mod tests {
             .await
             .unwrap();
         let summary = finish(&runtime, &summary.id).await;
-        assert_ne!(summary.status, RunStatus::Success, "{summary:?}");
-        assert_eq!(tool_results(&runtime, &summary.id).await, 0);
+        // The call is refused, and the model still gets to write its summary.
+        assert_eq!(summary.status, RunStatus::Success, "{summary:?}");
+        assert_eq!(count(&runtime, &summary.id, "tool-call").await, 0);
+        assert_eq!(count(&runtime, &summary.id, "tool-result").await, 0);
+        assert_eq!(count(&runtime, &summary.id, "ruza-tool-invalid").await, 1);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 

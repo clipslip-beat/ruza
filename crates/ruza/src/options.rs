@@ -136,7 +136,7 @@ impl StructuredOutput {
     }
 }
 
-/// Execution resource budgets for model dispatches, tool attempts, child runs, and total tokens.
+/// Execution resource budgets for model dispatches, tool attempts, child runs, tokens, and cost.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetSpec {
@@ -148,6 +148,13 @@ pub struct BudgetSpec {
     pub max_child_runs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_tokens: Option<u64>,
+    /// Spending limit in millionths of a US dollar: `500_000` is $0.50.
+    ///
+    /// Checked before each model call against what finished calls cost, so the call that crosses
+    /// the limit still completes. Prices are those of [`crate::UsageTotals::cost_usd`]; once a call
+    /// has no complete price, no further call starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_micro_usd: Option<u64>,
 }
 
 impl BudgetSpec {
@@ -179,6 +186,12 @@ impl BudgetSpec {
         self
     }
 
+    /// Sets the spending limit in millionths of a US dollar; see [`Self::max_cost_micro_usd`].
+    pub fn with_max_cost_micro_usd(mut self, limit: u64) -> Self {
+        self.max_cost_micro_usd = Some(limit);
+        self
+    }
+
     /// Ensures every configured budget ceiling is strictly positive.
     pub fn validate(&self) -> Result<()> {
         for limit in [
@@ -186,6 +199,7 @@ impl BudgetSpec {
             self.max_tool_attempts,
             self.max_child_runs,
             self.max_total_tokens,
+            self.max_cost_micro_usd,
         ]
         .into_iter()
         .flatten()

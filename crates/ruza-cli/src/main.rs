@@ -180,6 +180,11 @@ enum Command {
         /// Cancel the run and fail if it does not complete within this many seconds.
         #[arg(long = "timeout", value_name = "SECS")]
         timeout_secs: Option<u64>,
+        /// Start no further model call once the run has cost this many US dollars, by list
+        /// price. The call that crosses the limit still completes. A model without a known
+        /// price stops after its first call.
+        #[arg(long, value_name = "USD", value_parser = parse_max_cost)]
+        max_cost: Option<u64>,
         /// The prompt; read from stdin when omitted or `-`.
         prompt: Vec<String>,
     },
@@ -398,6 +403,7 @@ async fn main() -> ExitCode {
             json,
             session_id,
             timeout_secs,
+            max_cost,
             prompt,
         }) => {
             if timeout_secs == Some(0) {
@@ -415,6 +421,7 @@ async fn main() -> ExitCode {
                             context_window: connection.context_window.clone(),
                             notices: connection.notices.clone(),
                             timeout: timeout_secs.map(Duration::from_secs),
+                            max_cost_micro_usd: max_cost,
                             stdin_consumed,
                         };
                         let code = exec::run(connection.client.clone(), options).await;
@@ -524,6 +531,21 @@ fn init_logging() {
                 })),
         )
         .init();
+}
+
+/// Reads dollars, such as `0.50` or `$0.50`, as millionths of a dollar.
+fn parse_max_cost(text: &str) -> Result<u64, String> {
+    let dollars: f64 = text
+        .trim()
+        .trim_start_matches('$')
+        .parse()
+        .map_err(|_| "expected an amount in US dollars, such as 0.50".to_owned())?;
+    let micros = (dollars * 1_000_000.0).round();
+    // The upper bound only keeps the conversion exact.
+    if !(1.0..=1e15).contains(&micros) {
+        return Err("must be at least 0.000001 and at most 1000000000 US dollars".into());
+    }
+    Ok(micros as u64)
 }
 
 /// Returns `(prompt_text, stdin_was_consumed)`.

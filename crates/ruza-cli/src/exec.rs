@@ -5,9 +5,9 @@
 //! Calls that need approval are asked on the terminal (or `/dev/tty` on Unix when stdin carried
 //! the prompt), or declined when no terminal is available.
 
-use ruza_client::{ApiClient, ContextWindow};
+use ruza_client::{ApiClient, BudgetSpec, ContextWindow, UsageTotals};
 use ruza_tui::{
-    app::{AppEvent, Command, TargetChoice},
+    app::{AppEvent, CUT_OFF, Command, TargetChoice},
     ui::{tool_label, tool_summary},
     worker::Worker,
 };
@@ -29,6 +29,8 @@ pub struct ExecOptions {
     pub context_window: Option<ContextWindow>,
     pub notices: Vec<String>,
     pub timeout: Option<Duration>,
+    /// Spending limit in millionths of a US dollar.
+    pub max_cost_micro_usd: Option<u64>,
     /// Whether `stdin` was already consumed to read the prompt.
     pub stdin_consumed: bool,
 }
@@ -46,7 +48,13 @@ pub async fn run(client: ApiClient, options: ExecOptions) -> ExitCode {
         eprintln!("{}", dim(&format!("note: {notice}")));
     }
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let worker = Worker::new(client.clone(), tx).with_context_window(options.context_window);
+    let budget = options.max_cost_micro_usd.map(|limit| BudgetSpec {
+        max_cost_micro_usd: Some(limit),
+        ..Default::default()
+    });
+    let worker = Worker::new(client.clone(), tx)
+        .with_context_window(options.context_window)
+        .with_budget(budget);
     tokio::spawn(worker.clone().bootstrap());
 
     let approval_input = select_approval_input(options.stdin_consumed);
@@ -58,6 +66,7 @@ pub async fn run(client: ApiClient, options: ExecOptions) -> ExitCode {
     let mut streamed: HashSet<String> = HashSet::new();
     let mut run_id: Option<String> = None;
     let mut ended_with_newline = true;
+    let mut cut_off = false;
     let mut out = std::io::stdout();
 
     loop {
@@ -167,6 +176,9 @@ pub async fn run(client: ApiClient, options: ExecOptions) -> ExitCode {
                         &mut out,
                     );
                 }
+                if event.event_type == "step-finish" {
+                    cut_off = event.payload["finish_reason"] == "length";
+                }
                 if event.event_type == "tool-call-approval" {
                     let call_id = event.payload["tool_call_id"]
                         .as_str()
@@ -245,6 +257,12 @@ pub async fn run(client: ApiClient, options: ExecOptions) -> ExitCode {
                     let _ = writeln!(out);
                 }
                 let _ = out.flush();
+                if !options.json {
+                    if cut_off {
+                        eprintln!("warning: {CUT_OFF}");
+                    }
+                    print_usage(&client, run_id.as_deref()).await;
+                }
                 return match status.as_str() {
                     "success" => ExitCode::SUCCESS,
                     other => {
@@ -269,6 +287,35 @@ pub async fn run(client: ApiClient, options: ExecOptions) -> ExitCode {
         }
     }
     ExitCode::FAILURE
+}
+
+/// Prints what the run used. Older servers cannot say, which must not fail the command.
+async fn print_usage(client: &ApiClient, run_id: Option<&str>) {
+    let Some(id) = run_id else { return };
+    let usage = tokio::time::timeout(Duration::from_secs(5), client.run_usage(id)).await;
+    if let Ok(Ok(usage)) = usage
+        && let Some(line) = usage_line(&usage.total)
+    {
+        eprintln!("{}", dim(&line));
+    }
+}
+
+/// `usage: 2 model calls · 200 in (180 cached) · 6 out · ~$0.0002`, or `None` when no tokens were
+/// reported. A `+` after the cost marks calls without a complete price.
+fn usage_line(total: &UsageTotals) -> Option<String> {
+    if total.input_tokens + total.output_tokens == 0 {
+        return None;
+    }
+    let calls = if total.calls == 1 { "call" } else { "calls" };
+    let mut line = format!(
+        "usage: {} model {calls} · {} in ({} cached) · {} out",
+        total.calls, total.input_tokens, total.cached_input_tokens, total.output_tokens
+    );
+    if let Some(cost) = total.cost_usd {
+        let cost = ruza_tui::app::cost_label(cost, total.unpriced_calls > 0);
+        line.push_str(&format!(" · {cost}"));
+    }
+    Some(line)
 }
 
 fn select_approval_input(stdin_consumed: bool) -> ApprovalInput {
@@ -517,6 +564,7 @@ mod tests {
             context_window: None,
             notices: Vec::new(),
             timeout: None,
+            max_cost_micro_usd: None,
             stdin_consumed: false,
         };
         // Test runners have no terminal on stdin, so the write must be declined, not executed.
@@ -526,6 +574,30 @@ mod tests {
             assert!(!project.path().join("out.txt").exists());
         }
         server.shutdown().await;
+    }
+
+    #[test]
+    fn the_usage_line_shows_only_what_is_known() {
+        let mut total = UsageTotals {
+            calls: 1,
+            ..Default::default()
+        };
+        assert_eq!(usage_line(&total), None, "offline models report nothing");
+        total.input_tokens = 100;
+        total.output_tokens = 3;
+        assert_eq!(
+            usage_line(&total).unwrap(),
+            "usage: 1 model call · 100 in (0 cached) · 3 out"
+        );
+        total.calls = 2;
+        total.cost_usd = Some(0.0125);
+        total.unpriced_calls = 1;
+        assert_eq!(
+            usage_line(&total).unwrap(),
+            "usage: 2 model calls · 100 in (0 cached) · 3 out · ~$0.0125+"
+        );
+        total.cost_usd = Some(0.000_01);
+        assert!(usage_line(&total).unwrap().ends_with("· <$0.0001+"));
     }
 
     #[test]

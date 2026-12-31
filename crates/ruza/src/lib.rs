@@ -22,6 +22,7 @@
 //! | JavaScript Code Mode | [`code_mode`] (feature `code-mode`) |
 //! | WebAssembly plugin tools | `wasm_tools` (feature `wasm`) |
 //! | Run traces | [`observability`] (OpenTelemetry export with feature `otel`) |
+//! | Token usage and cost | [`Runtime::get_run_usage`] |
 //!
 //! The repository README has a guide to each capability, and the crate's `examples/` directory has an
 //! offline, runnable example for most of them.
@@ -120,6 +121,7 @@ mod runtime;
 mod schema;
 pub mod suspension;
 pub mod tool_search;
+mod usage;
 #[cfg(feature = "wasm")]
 pub mod wasm_tools;
 pub mod workflow;
@@ -144,7 +146,7 @@ pub use processors::{
     OutputStepContext, OutputStepDecision, OutputStepResponse, OutputStepToolCall,
 };
 pub use registry::{Catalog, CatalogDefinition, Registry, ToolContext, ToolDefinition};
-pub use runtime::{BudgetUsage, Runtime};
+pub use runtime::{BudgetUsage, MAX_AGENT_INPUT_BYTES, Runtime};
 /// The schema derive used by typed tools and workflow steps; derive with this version.
 pub use schemars;
 pub use suspension::{
@@ -152,6 +154,7 @@ pub use suspension::{
     ToolSuspensionStatus,
 };
 pub use tool_search::ToolSearch;
+pub use usage::{ModelUsage, RunUsage, RunUsageEntry, UsageTotals};
 pub use workflow::{RetryPolicy, TypedChain, TypedStep, Workflow, WorkflowNode};
 pub use workflow::{StepContext, WorkflowState, WorkflowStateDefinition};
 
@@ -193,6 +196,8 @@ pub enum Error {
     #[error("processor aborted")]
     ProcessorAbort { processor_id: String },
     /// Failure explicitly confirmed by the tool author to have produced no unknown external effects.
+    /// The model reads the message and the run goes on; any other error from a tool leaves its
+    /// outcome unknown and stops the run until someone settles it. See [`Error::tool_failure`].
     #[error("{message}")]
     KnownToolFailure {
         code: ErrorCode,
@@ -211,6 +216,17 @@ pub enum Error {
     ShuttingDown,
 }
 impl Error {
+    /// A failure for the model to read and act on, returned by a tool that knows it changed nothing
+    /// or how things stand now: `Err(Error::tool_failure("no order with this number"))`. Use
+    /// [`Error::KnownToolFailure`] to choose the code or to mark the failure retryable.
+    pub fn tool_failure(message: impl Into<String>) -> Self {
+        Self::KnownToolFailure {
+            code: ErrorCode::ToolFailure,
+            message: message.into(),
+            retryable: false,
+        }
+    }
+
     /// Stable machine-readable code for this error, as used on the wire.
     pub fn code(&self) -> ErrorCode {
         match self {

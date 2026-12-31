@@ -456,7 +456,7 @@ async fn legacy_read_only_unknown_script_keeps_outer_reconciliation() {
     registry
         .register_tool::<Value, Value, _>("read", "1", false, move |_, _| {
             observed.fetch_add(1, Ordering::SeqCst);
-            Err(ruza::Error::Internal("read result unavailable".into()))
+            panic!("read result unavailable")
         })
         .unwrap();
     registry.set_tool_read_only("read", "1", true).unwrap();

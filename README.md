@@ -155,6 +155,10 @@ Every example below runs offline with scripted models:
 - A **thread** is a conversation; a **run** executes one target (an agent, a workflow, or a single
   tool) on a thread. `Runtime::start` admits a run durably and returns immediately;
   `generate_agent` and `stream_agent` wait for or stream an agent run.
+- An agent's input is a string, or an array of parts for models that read images:
+  `[{"type": "text", "text": "What is this?"}, {"type": "image", "media_type": "image/png",
+  "data": "<base64>"}]`. An image has `data`, `url`, or `file_id`, whichever the provider's API
+  takes. One input may be up to 4 MiB, over `/v1` too.
 - `request_id` makes starting idempotent: the same ID and request return the original run, a
   different request with the same ID returns a conflict. Keep it when retrying.
 - `Runtime::events(run_id, after, limit)` pages the durable event log; `subscribe` and `watch_run`
@@ -182,10 +186,19 @@ runtime.approve_tool_call(&run.id, &call_id).await?;
 runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into())).await?;
 ```
 
+- Arguments that do not match a tool's schema go back to the model with the reason, so it can call
+  again. The tool does not run, and nobody is asked to approve the call.
+- A call to a tool the agent does not have also goes back to the model. None of the calls in that
+  reply run. The step limit ends a run whose model keeps getting it wrong.
 - Pending approvals are listed on `Run::pending_approvals` and by `Runtime::list_approvals`. The
   approved call executes with the stored arguments of the exact tool version, once.
-- A tool can pause itself and wait for outside input with `ToolSuspension` / `SuspendPayload`, and
-  report an expected, model-visible failure by returning `Error::KnownToolFailure`.
+- When a tool fails but knows how things stand, return `Error::tool_failure("no such order")`: the
+  model reads the message and carries on. After any other error the runtime cannot tell what the
+  tool did, so the call becomes `outcome_unknown` and the run waits for `Runtime::resolve`.
+- Mark a tool that changes nothing with `Registry::set_tool_read_only`. Any error it returns goes to
+  the model, so keep secrets out of the message, and stopping a run while it reads leaves nothing to
+  resolve. A tool that panics or is running when the process dies stays `outcome_unknown`.
+- A tool can pause itself and wait for outside input with `ToolSuspension` / `SuspendPayload`.
 - `Runtime::invoke_tool` runs a single tool through the same ledger without an agent.
 - `ruza_tools::register` or `register_with` adds the coding agent's file, edit, shell, and web
   tools (with sandbox and approval policy) to your own agents; `ruza_tools::skills` (`discover`,
@@ -211,7 +224,10 @@ runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into
 - `AgentModel::router("provider/model")` uses the same providers as the CLI; `AgentModel::Scripted`
   replays fixed turns for tests.
 - Budgets: `Runtime::start_with_budget` (or `budget` on `POST /v1/runs`) caps model calls, tool
-  calls, tokens, and child runs for a run and everything it delegates.
+  calls, tokens, child runs, and estimated cost for a run and everything it delegates. The cost
+  limit, `max_cost_micro_usd`, is in millionths of a US dollar (`500000` is $0.50) and is checked
+  before each model call, so the call that crosses it still completes. After a call without a known
+  price, no further call starts.
 - `Registry::register_agent_selector` picks a model and a subset of tools per request from private
   request context; the choice is frozen when the run is admitted.
 - Processors register on `Registry::processors_mut()` / `register_processor`, including
@@ -246,6 +262,9 @@ runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into
   Requests to `anthropic/…` models mark that prefix for caching when the agent has tools or the
   thread has earlier messages.
   Each `step-start` event carries a `context` object with the estimate and what was trimmed.
+- **Images in history.** An earlier image counts as 6 400 characters of the history window, however
+  large its data is, and one window carries at most 4 MiB of image data. Summaries, titles, and
+  recall read `[image]` in its place.
 - **Conversation compaction.** `Registry::set_conversation_compaction(
   ConversationCompactionConfig::new(model_ref))` summarizes the older part of a thread with a
   registered model source once `compact_at_tokens` (default 48 000) of history is unsummarized,
@@ -293,7 +312,9 @@ Limits: concurrency up to 1024, loops up to 100000 iterations, retries up to 100
 - **Titles**: `Registry::set_thread_titles(ThreadTitleConfig::new(model_ref))` titles threads after
   their first successful turn. Only placeholder titles are replaced; a title a person chose stays.
 - **Recall**: `register_message_recall` and `register_semantic_recall` retrieve earlier messages or
-  documents by similarity and freeze the hits when the run is admitted.
+  documents by similarity and freeze the hits when the run is admitted. Message recall compares the
+  first 16 KiB of each message. Hits that do not fit are left out: `max_chars` of the policy limits
+  their text, and memory and retrieved text together may take 16 KiB of a run.
 
 ### Retrieval
 
@@ -422,6 +443,24 @@ against any `/v1` server.
 nested runs. With the `otel` feature, `ServerConfig::otlp_endpoint` (or `serve --otlp-endpoint`)
 exports them to an OpenTelemetry collector over OTLP/HTTP.
 
+`Runtime::get_run_usage` (and `GET /v1/runs/{id}/usage`) returns what a run used, in total, per
+model, and per run: model calls, input tokens (with the cached part), output tokens, and cost in
+US dollars. It reads the stored events, so it works during a run, after a restart, and without a
+budget.
+
+- Delegated and background runs on the same machine are included. Delegations to other machines are
+  only counted, in `remote_children`.
+- The cost is the provider's own figure when it reports one, otherwise an estimate from public list
+  prices, also behind a custom base URL. It is not a bill.
+- Missing figures are counted, not treated as zero: `unreported_calls` have no token count, and
+  `unpriced_calls` have no known price or only a partial one. `cost_usd` is null when no call has a
+  known price.
+
+```rust
+let usage = runtime.get_run_usage(&run.id).await?;
+println!("{} input tokens, cost {:?}", usage.total.input_tokens, usage.total.cost_usd);
+```
+
 ### SDK Cargo features
 
 | Crate | Feature | Enables |
@@ -469,7 +508,7 @@ is a typed client for all of it.
 | Documents and search | `GET,POST /v1/{threads,resources}/{id}/documents`, `DELETE …/documents/{source_id}`, `POST /v1/{threads,resources}/{id}/retrieval/search` |
 | Evaluations | `GET /v1/datasets`, `POST /v1/datasets/{id}/versions`, `GET /v1/datasets/{id}/versions/{version}`, `GET,POST /v1/experiments`, `GET /v1/experiments/{id}`, `POST …/cancel`, `…/resume`, `GET /v1/experiments/compare` |
 | Scores | `GET,POST /v1/runs/{id}/scores`, `POST /v1/runs/{id}/scores/exact` |
-| Tracing | `GET /v1/runs/{id}/trace`, `POST /v1/runs/{id}/trace/export` |
+| Tracing and usage | `GET /v1/runs/{id}/trace`, `POST /v1/runs/{id}/trace/export`, `GET /v1/runs/{id}/usage` |
 | Agent configuration | `GET,PUT /v1/config/agents/{id}/draft`, `POST …/publish`, `POST …/preview` |
 | Model providers | `GET /v1/providers`, `PUT /v1/providers/{id}`, `GET /v1/model-sources` |
 | Webhooks | `POST /v1/hooks/{name}` (per-binding token) |
@@ -1000,6 +1039,7 @@ ruza exec "list the public functions in src/lib.rs"             # reply on stdou
 cat task.md | ruza exec                                         # read prompt from stdin
 ruza exec --auto-edit "fix compiler warnings in src/"           # allow file edits without prompting
 ruza exec --full-auto --timeout 300 "run tests and fix bugs"    # non-interactive run with a 300 s timeout
+ruza exec --max-cost 0.50 "review the last commit"              # start no further model call after $0.50
 ruza exec --json "run the tests" > events.jsonl                 # stream every durable run event as JSONL
 ruza exec --session thr_0193… "now add unit tests for edge cases"
 ```
@@ -1007,6 +1047,12 @@ ruza exec --session thr_0193… "now add unit tests for edge cases"
 `exec` prompts for approvals when stdin is a terminal and declines them otherwise. Pressing
 `Ctrl+C` requests graceful run cancellation before exiting, and exit code `0` is returned only
 when the run succeeds.
+
+When the run ends, a line on stderr says what it used, for example
+`usage: 2 model calls · 200 in (180 cached) · 6 out · ~$0.0002`. The cost is an estimate from list
+prices; a `+` after it marks calls without a complete price. `--max-cost` uses the same prices: the
+call that crosses the limit still completes, and a model without a known price stops after its first
+call.
 
 ## Crates
 

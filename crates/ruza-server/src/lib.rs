@@ -19,7 +19,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{
-        ConnectInfo, FromRequest, Path, Query, Request, State, WebSocketUpgrade,
+        ConnectInfo, DefaultBodyLimit, FromRequest, Path, Query, Request, State, WebSocketUpgrade,
         ws::{Message as WsMessage, WebSocket},
     },
     http::{HeaderValue, StatusCode, header},
@@ -461,7 +461,9 @@ fn build_router(
         .route("/v1/threads/{id}/compact", post(compact_thread))
         .route(
             "/v1/threads/{id}/inbox",
-            get(list_thread_inbox).post(enqueue_thread_inbox),
+            get(list_thread_inbox)
+                .post(enqueue_thread_inbox)
+                .layer(DefaultBodyLimit::max(MAX_RUN_BODY_BYTES)),
         )
         .route(
             "/v1/threads/{id}/inbox/{inbox_id}/cancel",
@@ -509,11 +511,17 @@ fn build_router(
         )
         .route("/v1/threads/{id}/retrieval/search", post(search_thread))
         .route("/v1/resources/{id}/retrieval/search", post(search_resource))
-        .route("/v1/runs", get(list_runs).post(start))
+        .route(
+            "/v1/runs",
+            get(list_runs)
+                .post(start)
+                .layer(DefaultBodyLimit::max(MAX_RUN_BODY_BYTES)),
+        )
         .route("/v1/runs/suspended", get(list_suspended_runs))
         .route("/v1/runs/{id}", get(get_run))
         .route("/v1/runs/{id}/resume", post(resume_run))
         .route("/v1/runs/{id}/trace", get(trace))
+        .route("/v1/runs/{id}/usage", get(run_usage))
         .route("/v1/runs/{id}/approvals", get(list_approvals))
         .route("/v1/runs/{id}/nodes", get(list_nodes))
         .route("/v1/runs/{id}/code-mode-calls", get(list_code_mode_calls))
@@ -1701,6 +1709,10 @@ async fn webhook(
     ))
 }
 
+/// Body limit of the routes that take agent input. JSON escapes can double the size of a text, so
+/// input within the runtime's own limit always gets through; other routes keep the 2 MiB default.
+const MAX_RUN_BODY_BYTES: usize = 2 * ruza::MAX_AGENT_INPUT_BYTES + 64 * 1024;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ThreadInboxInput {
@@ -2270,6 +2282,12 @@ struct StartRunInput {
 }
 async fn get_run(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<ruza::Run>> {
     Ok(Json(s.runtime.get_run(&id).await?))
+}
+async fn run_usage(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ruza::RunUsage>> {
+    Ok(Json(s.runtime.get_run_usage(&id).await?))
 }
 async fn trace(
     State(s): State<AppState>,

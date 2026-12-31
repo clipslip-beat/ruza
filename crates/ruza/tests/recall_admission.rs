@@ -7,6 +7,7 @@ use ruza::{
     retrieval::Embedder,
 };
 use serde_json::{Value, json};
+use sqlx::Connection as _;
 use std::{
     future::Future,
     pin::Pin,
@@ -42,8 +43,10 @@ impl Embedder for Probe {
     }
     fn embed<'a>(
         &'a self,
-        _: &'a str,
+        text: &'a str,
     ) -> Pin<Box<dyn Future<Output = ruza::Result<Vec<f64>>> + Send + 'a>> {
+        assert!(!text.trim().is_empty() && text.len() <= 16 * 1024);
+        assert!(!text.contains("base64"), "encoded images are not text");
         let index = self.embeddings.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             if self.block_first && index == 0 {
@@ -359,4 +362,124 @@ async fn experiment_target_and_judge_are_isolated_from_automatic_recall() {
     assert_eq!(done.cases[0].scores[0].value, 1.0);
     assert_eq!(probe.embeddings.load(Ordering::SeqCst), 0);
     runtime.shutdown(Duration::from_secs(2)).await.unwrap();
+}
+
+/// Message sizes are up to the people writing them, so none may keep a thread from going on.
+#[tokio::test]
+async fn long_messages_do_not_block_later_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = Arc::new(Probe::default());
+    let runtime = Runtime::open(dir.path().join("db.sqlite"), registry(probe.clone()))
+        .await
+        .unwrap();
+    let thread = runtime.create_thread(None, None).await.unwrap();
+    let ask = |id: &str, input: Value| {
+        let mut request = request(id, &thread.id);
+        request.target.id = "target".into();
+        request.input = input;
+        // Leaves only the last message in the history window; the others are up for recall.
+        request.context_window = ContextWindow {
+            last_messages: 1,
+            max_chars: 1_000_000,
+        };
+        runtime.generate_agent(request)
+    };
+    let image =
+        json!({"type": "image", "data": "base64".repeat(20_000), "media_type": "image/png"});
+    // The long ones exceed what is sent for one embedding and the recall budget of 1000 characters.
+    for (id, input) in [
+        ("log", json!("log line 猫\n".repeat(2_000))),
+        ("dump", json!("x".repeat(120_000))),
+        ("picture", json!([image])),
+        (
+            "caption",
+            json!([{"type": "text", "text": "my cat"}, image]),
+        ),
+        ("short", json!("remember the milk")),
+        ("last", json!("what should I buy?")),
+    ] {
+        let run = ask(id, input).await.unwrap();
+        assert_eq!(run.status, RunStatus::Success, "{id}: {:?}", run.error);
+    }
+    runtime.shutdown(Duration::from_secs(2)).await.unwrap();
+}
+
+/// Memory and retrieved text share 16 KiB of a request, less than a recall policy may ask for.
+#[tokio::test]
+async fn recall_fills_only_the_room_that_is_left() {
+    struct Same;
+    impl Embedder for Same {
+        fn model_id(&self) -> &str {
+            "offline/same"
+        }
+        fn embed<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = ruza::Result<Vec<f64>>> + Send + 'a>> {
+            Box::pin(async { Ok(vec![1.0]) })
+        }
+    }
+    let mut registry = Registry::new();
+    registry
+        .register_agent(AgentDefinition::new(
+            "target",
+            "1",
+            AgentModel::Scripted {
+                turns: vec![ScriptedTurn::text("answer")],
+            },
+        ))
+        .unwrap();
+    registry
+        .register_message_recall(
+            MessageRecallPolicy {
+                id: "roomy".into(),
+                version: "1".into(),
+                model_id: "offline/same".into(),
+                target: WorkingMemoryTarget::Thread,
+                top_k: 100,
+                max_chars: 100_000,
+                max_messages: 100,
+            },
+            Arc::new(Same),
+        )
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let runtime = Runtime::open(&path, registry).await.unwrap();
+    let thread = runtime.create_thread(None, None).await.unwrap();
+    let mut last = None;
+    for index in 0..8 {
+        let mut request = request(&format!("run-{index}"), &thread.id);
+        request.target.id = "target".into();
+        request.input = json!(format!("{index}{}", "\"".repeat(2_500)));
+        request.context_window = ContextWindow {
+            last_messages: 1,
+            max_chars: 1_000_000,
+        };
+        let run = runtime.generate_agent(request).await.unwrap();
+        assert_eq!(run.status, RunStatus::Success, "{:?}", run.error);
+        last = Some(run);
+    }
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+    let mut db = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    let (retrieval, audit): (String, String) = sqlx::query_as(
+        "SELECT retrieval_snapshot,recall_snapshot FROM run_contexts WHERE run_id=?",
+    )
+    .bind(&last.unwrap().id)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert!((8 * 1024..=16 * 1024).contains(&retrieval.len()));
+    let retrieval: Vec<Value> = serde_json::from_str(&retrieval).unwrap();
+    let audit: Value = serde_json::from_str(&audit).unwrap();
+    let audit = &audit["message"];
+    // The audit names exactly what the model was given, and how much was left out.
+    assert_eq!(audit["hits"].as_array().unwrap().len(), retrieval.len());
+    // Seven earlier prompts and seven replies, less the reply that is in the history window.
+    assert_eq!(
+        audit["over_budget"].as_u64().unwrap() as usize + retrieval.len(),
+        13
+    );
 }

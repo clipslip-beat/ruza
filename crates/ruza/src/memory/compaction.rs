@@ -12,7 +12,9 @@
 
 use crate::{
     Error, Message, Registry, Result, Run, RunStatus, Runtime, StartRun, Target, TargetKind,
-    Thread, config::ModelRef, context::count_tokens,
+    Thread,
+    config::ModelRef,
+    context::{IMAGE_TOKENS, count_tokens},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -190,13 +192,6 @@ pub(crate) fn summary_messages(summary: &Message) -> [rig_core::completion::Mess
     ]
 }
 
-fn message_text(message: &Message) -> String {
-    match &message.content {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Job {
     kind: String,
@@ -233,10 +228,15 @@ async fn plan_in_tx(
         .iter()
         .map(|row| crate::runtime::decode::<Message>(row.get(0)))
         .collect::<Result<Vec<_>>>()?;
-    let sizes: Vec<u64> = messages
+    // What a message costs in a request, and what its text costs the summarizer.
+    let (texts, sizes): (Vec<(String, u64)>, Vec<u64>) = messages
         .iter()
-        .map(|message| count_tokens(&message_text(message)))
-        .collect();
+        .map(|message| {
+            let (text, images) = super::plain_text(&message.content);
+            let tokens = count_tokens(&text);
+            ((text, tokens), tokens + images * IMAGE_TOKENS)
+        })
+        .unzip();
     let pending: u64 = sizes.iter().sum();
     if !force && pending < config.compact_at_tokens {
         return Ok(None);
@@ -259,18 +259,18 @@ async fn plan_in_tx(
     let mut used = previous.as_deref().map(count_tokens).unwrap_or_default();
     let mut folded = 0usize;
     let mut folded_tokens = 0u64;
-    for (message, size) in messages.iter().zip(&sizes).take(foldable) {
-        if folded > 0 && used + size > budget {
+    for ((message, (text, tokens)), size) in messages.iter().zip(texts).zip(&sizes).take(foldable) {
+        if folded > 0 && used + tokens > budget {
             break;
         }
-        let mut text = message_text(message);
-        if *size > budget {
+        let mut text = text;
+        if tokens > budget {
             // A single oversized message is cut for the summarizer; the summary notes it was long.
             let keep = usize::try_from(budget.saturating_mul(3)).unwrap_or(usize::MAX);
             text = text.chars().take(keep).collect::<String>() + " [message truncated]";
         }
         input.push_str(&format!("\n[{}]\n{}\n", message.role, text));
-        used += size.min(&budget);
+        used += tokens.min(budget);
         folded += 1;
         folded_tokens += size;
     }

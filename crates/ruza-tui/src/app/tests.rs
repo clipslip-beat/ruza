@@ -188,7 +188,9 @@ fn streams_text_and_pairs_tool_results() {
         app.usage,
         Usage {
             input: 120,
-            output: 30
+            output: 30,
+            unpriced: true,
+            ..Usage::default()
         }
     );
     app.update(AppEvent::RunFinished {
@@ -198,6 +200,54 @@ fn streams_text_and_pairs_tool_results() {
     });
     assert!(!app.is_busy());
     assert_eq!(app.status, "ready");
+}
+
+#[test]
+fn status_adds_up_tokens_and_marks_a_cost_that_is_not_complete() {
+    let mut app = App::new("local");
+    ready(&mut app, vec![]);
+    app.update(AppEvent::RunStarted(run("run", "running", json!([]))));
+    let status = |app: &mut App| {
+        type_text(app, "/status");
+        app.update(key(KeyCode::Enter));
+        match app.transcript.last() {
+            Some(Entry::Notice(text)) => text.clone(),
+            other => panic!("expected a notice: {other:?}"),
+        }
+    };
+    let finish = |usage: Value| event("run", "step-finish", json!({"usage": usage}));
+    // A model without a price, such as a local one, shows no cost at all.
+    app.update(finish(json!({"input_tokens": 10, "output_tokens": 1})));
+    let text = status(&mut app);
+    assert!(text.contains("Tokens: 10 in (0 cached), 1 out"), "{text}");
+    assert!(!text.contains("Cost"), "{text}");
+
+    app.update(finish(json!({
+        "input_tokens": 100, "cached_input_tokens": 90, "output_tokens": 3,
+        "cost": {"total": 0.0125},
+    })));
+    let text = status(&mut app);
+    assert!(text.contains("Tokens: 110 in (90 cached), 4 out"), "{text}");
+    // The plus says that the first call is missing from the sum.
+    assert!(text.ends_with("Cost: ~$0.0125+"), "{text}");
+}
+
+#[test]
+fn a_reply_cut_off_by_the_output_limit_says_so() {
+    let mut app = App::new("local");
+    ready(&mut app, vec![]);
+    app.update(AppEvent::RunStarted(run("run", "running", json!([]))));
+    let notices = |app: &App| {
+        app.transcript
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Notice(text) if text == CUT_OFF))
+            .count()
+    };
+    for (reason, expected) in [("tool-calls", 0), ("length", 1), ("stop", 1)] {
+        let payload = json!({"usage": {}, "finish_reason": reason});
+        app.update(event("run", "step-finish", payload));
+        assert_eq!(notices(&app), expected, "{reason}");
+    }
 }
 
 #[test]

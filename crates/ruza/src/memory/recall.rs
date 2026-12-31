@@ -17,7 +17,9 @@ pub struct SemanticRecallSource {
 }
 
 /// Host-bound automatic recall policy; scope is always derived from the current thread and cannot target arbitrary resources.
-/// Up to 32 sources, 100 results, and 100,000 Unicode characters.
+/// Up to 32 sources, 100 results, and 100,000 Unicode characters. Results that exceed `max_chars`
+/// fail the run rather than being dropped. The first 16 KiB of a prompt are compared; a prompt
+/// without text, such as an image alone, recalls nothing.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticRecallPolicy {
@@ -183,7 +185,7 @@ pub(crate) async fn recall_in_tx(
             ));
         }
         for row in rows {
-            let vector: Vec<f64> = serde_json::from_str(row.get::<&str, _>(2))?;
+            let vector: Vec<f64> = crate::retrieval::decode_vector(row.get(2))?;
             if vector.len() != prepared.vector.len() {
                 return Err(Error::Conflict(
                     "recall document vector dimensions are corrupted".into(),

@@ -414,6 +414,12 @@ async fn budget_case(child_limit: u64) {
         let usage = runtime.get_budget_usage(&parent.id).await.unwrap().unwrap();
         assert_eq!(usage.child_runs, 1);
         assert_eq!(usage.model_dispatches, 2);
+        // The usage summary finds the background run through its task.
+        let summary = runtime.get_run_usage(&parent.id).await.unwrap();
+        assert_eq!(summary.total.calls, 2);
+        assert_eq!(summary.runs.len(), 2);
+        assert_eq!(&summary.runs[1].run_id, child_id);
+        assert_eq!(summary.runs[1].parent_run_id.as_ref(), Some(&parent.id));
         assert_eq!(
             runtime.get_budget_usage(child_id).await.unwrap().unwrap(),
             usage

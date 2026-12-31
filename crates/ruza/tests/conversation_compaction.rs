@@ -311,3 +311,42 @@ async fn manual_compaction_survives_restart_and_skips_short_threads() {
     assert!(texts.contains("turn2-word0") && texts.contains("turn3-word0"));
     assert!(runtime.compact_thread("missing-thread").await.is_err());
 }
+
+#[tokio::test]
+async fn images_are_named_in_summaries_and_do_not_trigger_them_by_their_size() {
+    let fixture = Fixture::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = open(&fixture, dir.path(), 4_000).await;
+    let thread = runtime.create_thread(None, None).await.unwrap().id;
+    for (id, input) in [
+        (
+            "image",
+            json!([
+                {"type": "text", "text": "what is this?"},
+                {"type": "image", "data": "QUJD".repeat(75_000), "media_type": "image/png"},
+            ]),
+        ),
+        ("next", json!("and on the left?")),
+    ] {
+        let run = runtime
+            .generate_agent(StartRun::new(
+                id,
+                &thread,
+                Target::new(TargetKind::Agent, "chat"),
+                input,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Success, "{:?}", run.error);
+    }
+    // The model still sees the image on the next turn.
+    let chat = fixture.captured.lock().unwrap().chat[1].to_string();
+    assert!(chat.contains("QUJDQUJD"));
+
+    runtime.compact_thread(&thread).await.unwrap().unwrap();
+    let captured = fixture.captured.lock().unwrap();
+    assert_eq!(captured.summaries.len(), 1, "only the requested summary");
+    let input = captured.summaries[0].to_string();
+    assert!(input.contains("[image]") && input.contains("what is this?"));
+    assert!(!input.contains("QUJDQUJD"));
+}

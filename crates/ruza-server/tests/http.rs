@@ -4508,3 +4508,66 @@ async fn webhook_authentication_delivery_and_idempotency() {
     stop.cancel();
     server.await.unwrap().unwrap();
 }
+
+/// The server takes what the runtime takes: an image near the 4 MiB input limit is well above the
+/// default body limit of the HTTP framework.
+#[tokio::test]
+async fn runs_and_the_inbox_accept_input_up_to_the_runtime_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = Registry::new();
+    registry
+        .register_agent(ruza::AgentDefinition::new(
+            "chat",
+            "1",
+            ruza::AgentModel::Scripted {
+                turns: vec![ruza::ScriptedTurn::text("seen")],
+            },
+        ))
+        .unwrap();
+    let runtime = Arc::new(
+        Runtime::open(dir.path().join("input.db"), registry)
+            .await
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve(listener, runtime.clone(), ServerConfig::default()));
+    let client = reqwest::Client::new();
+    let limit = ruza::MAX_AGENT_INPUT_BYTES;
+    let image = |bytes: usize| json!([{"type": "image", "data": "A".repeat(bytes), "media_type": "image/png"}]);
+    for (route, input, status) in [
+        ("runs", image(limit - 1024), 202),
+        ("inbox", image(limit - 1024), 202),
+        // Every character is escaped, so the body is twice as long as the text.
+        ("runs", json!("\n".repeat(limit)), 202),
+        // Slightly too long: the runtime says what the limit is.
+        ("runs", image(limit), 422),
+        ("inbox", image(limit), 422),
+        // Twice as long: refused while reading. Only just, or the refusal would race the upload.
+        ("runs", image(2 * limit + 64 * 1024), 413),
+    ] {
+        let thread = runtime.create_thread(None, None).await.unwrap().id;
+        let path = match route {
+            "runs" => "runs".to_owned(),
+            _ => format!("threads/{thread}/inbox"),
+        };
+        let response = client
+            .post(format!("{base}/{path}"))
+            .json(&json!({
+                "request_id": thread,
+                "thread_id": thread,
+                "target": {"kind": "agent", "id": "chat"},
+                "input": input,
+            }))
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("{route}, expecting {status}: {error:?}"));
+        assert_eq!(response.status(), status, "{route}");
+        let body: Value = response.json().await.unwrap();
+        if status == 422 {
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.contains("4 MiB"), "{message}");
+        }
+    }
+    server.abort();
+}

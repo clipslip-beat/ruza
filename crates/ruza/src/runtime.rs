@@ -79,6 +79,7 @@ pub(crate) fn validate_budget_spec(spec: &crate::options::BudgetSpec) -> Result<
         spec.max_tool_attempts,
         spec.max_child_runs,
         spec.max_total_tokens,
+        spec.max_cost_micro_usd,
     ]
     .into_iter()
     .flatten()
@@ -172,6 +173,23 @@ pub(crate) async fn reserve_budget_in_tx(
             ));
         }
     }
+    // Only before a model call: a reply that is already paid for is never thrown away.
+    if let Some(limit) = spec.max_cost_micro_usd
+        && model_dispatches > 0
+    {
+        let (spent_usd, unpriced) = crate::usage::budget_cost(db, &root_run_id).await?;
+        if spent_usd * 1_000_000.0 >= limit as f64 {
+            return Err(Error::Conflict(format!(
+                "run budget exceeded max_cost_micro_usd ({limit})"
+            )));
+        }
+        if unpriced > 0 {
+            return Err(Error::Conflict(
+                "run cost budget cannot be verified because a model call has no complete price"
+                    .into(),
+            ));
+        }
+    }
 
     sqlx::query(
         "UPDATE run_budgets SET model_dispatches=?,tool_attempts=?,child_runs=?,total_tokens=?,unknown_tokens=?,updated_at=? WHERE root_run_id=?",
@@ -197,7 +215,8 @@ pub(crate) async fn reserve_budget_in_tx(
     Ok(())
 }
 
-const MAX_AGENT_INPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Largest agent input, encoded: a string or an array of text and image parts.
+pub const MAX_AGENT_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
 fn is_valid_image_media_type(value: &str) -> bool {
     matches!(
@@ -3071,7 +3090,7 @@ impl Runtime {
                 return Err(Error::Invalid("invalid message window parameters".into()));
             }
             let mut history = Vec::<Message>::new();
-            let mut characters = 0usize;
+            let mut admitted = crate::memory::WindowBudget::new(window.max_chars);
             // The newest summary stands in for every message it covers; only later ones are read.
             let summary = if window.last_messages == 0 {
                 None
@@ -3079,7 +3098,7 @@ impl Runtime {
                 crate::memory::compaction::latest_summary_in_tx(&mut tx, &run.thread_id).await?
             };
             if let Some(summary) = &summary {
-                characters = summary.message.content.to_string().chars().count();
+                admitted.chars = summary.message.content.to_string().chars().count();
             }
             {
                 let mut rows = sqlx::query(
@@ -3092,22 +3111,17 @@ impl Runtime {
                 .fetch(&mut *tx);
                 while let Some(row) = rows.try_next().await? {
                     let message: Message = decode(row.get(0))?;
-                    let size = message.content.to_string().chars().count();
-                    let total = characters
-                        .checked_add(size)
-                        .ok_or_else(|| Error::Invalid("message window budget overflow".into()))?;
-                    if total > window.max_chars {
+                    if !admitted.admit(&message.content)? {
                         if history.is_empty() {
                             return Err(Error::ContextBudgetExceeded);
                         }
                         break;
                     }
-                    characters = total;
                     history.push(message);
                 }
             }
             if let Some(summary) = summary
-                && characters <= window.max_chars
+                && admitted.chars <= window.max_chars
             {
                 history.push(summary.message);
             }
@@ -3117,8 +3131,15 @@ impl Runtime {
             let mut retrieval =
                 crate::retrieval::snapshot_in_tx(&mut tx, &thread, &request.retrieval_refs).await?;
             let recall_snapshot = if let Some(prepared) = &prepared_recall {
-                let (hits, audit) =
-                    crate::memory::freeze_run_recall(&mut tx, &thread, prepared, &history).await?;
+                let used = encode(&memory)?.len() + encode(&retrieval)?.len();
+                let (hits, audit) = crate::memory::freeze_run_recall(
+                    &mut tx,
+                    &thread,
+                    prepared,
+                    &history,
+                    crate::memory::MAX_PRIVATE_CONTEXT_BYTES.saturating_sub(used),
+                )
+                .await?;
                 retrieval.extend(hits);
                 Some(encode(&audit)?)
             } else {
@@ -3136,7 +3157,7 @@ impl Runtime {
                     &thread,
                     &self.inner.registry,
                     &mut memory,
-                    (16usize * 1024).saturating_sub(retrieval_json.len()),
+                    crate::memory::MAX_PRIVATE_CONTEXT_BYTES.saturating_sub(retrieval_json.len()),
                 )
                 .await?;
             }
@@ -3144,7 +3165,7 @@ impl Runtime {
             if memory_json
                 .len()
                 .checked_add(retrieval_json.len())
-                .is_none_or(|size| size > 16 * 1024)
+                .is_none_or(|size| size > crate::memory::MAX_PRIVATE_CONTEXT_BYTES)
             {
                 return Err(Error::ContextBudgetExceeded);
             }
@@ -3574,6 +3595,25 @@ impl Runtime {
                 .bind(encode(&status)?).bind(output.map(encode).transpose()?).bind(error.map(encode).transpose()?).bind(now()).bind(node_id).execute(&mut **tx).await?;
         }
         Ok(())
+    }
+    /// Settles a read-only call that was running when its run was stopped. It changed nothing, so
+    /// nobody has to check its outcome.
+    pub(crate) async fn cancel_read_in_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        run: &mut Run,
+        call_id: &str,
+    ) -> Result<()> {
+        sqlx::query("UPDATE calls SET status='cancelled' WHERE id=? AND status='started'")
+            .bind(call_id)
+            .execute(&mut **tx)
+            .await?;
+        let error = ErrorBody {
+            code: crate::ErrorCode::custom("canceled"),
+            message: "the run was stopped while this read-only tool was running".into(),
+        };
+        Self::sync_attempt(tx, call_id, "cancelled", Some(&error)).await?;
+        let payload = json!({"call_id":call_id,"output":null,"error":error});
+        Self::save(tx, run, crate::EventKind::ToolResult, payload).await
     }
     async fn mark_started_unknown(&self, run: &mut Run) -> Result<bool> {
         let calls =
@@ -4384,7 +4424,7 @@ impl Runtime {
             return Ok(());
         }
 
-        let result = (tool.handler)(context, node_input.clone()).await;
+        let result = tool.run(context, node_input.clone()).await;
         self.finish_tool_attempt(&call_id, &attempt_id);
 
         let mut tx = self.write_tx().await?;
@@ -5251,17 +5291,26 @@ impl Runtime {
         for agent in agents {
             self.cancel_tool(&format!("model:{}", agent.get::<String, _>(0)));
         }
-        let calls =
-            sqlx::query("SELECT id,tool_id,input FROM calls WHERE run_id=? AND status='started'")
-                .bind(run_id)
-                .fetch_all(&mut *tx)
-                .await?;
+        let calls = sqlx::query(
+            "SELECT id,tool_id,input,version FROM calls WHERE run_id=? AND status='started'",
+        )
+        .bind(run_id)
+        .fetch_all(&mut *tx)
+        .await?;
         for call in calls {
             let call_id: String = call.get(0);
             let tool_id: String = call.get(1);
             let input: Value = decode(call.get(2))?;
             if let Some((_, token)) = self.inner.cancellations.lock().unwrap().get(&call_id) {
                 token.cancel();
+            }
+            let version: String = call.get(3);
+            let tool = self.inner.registry.tool_version(&tool_id, &version);
+            if tool.is_some_and(|tool| tool.definition.read_only) {
+                Self::cancel_read_in_tx(&mut tx, &mut run, &call_id).await?;
+                let canceled = crate::NodeStatus::Canceled;
+                Self::sync_call_node(&mut tx, &call_id, canceled, None, None).await?;
+                continue;
             }
             sqlx::query("UPDATE calls SET status='unknown' WHERE id=? AND status='started'")
                 .bind(&call_id)
@@ -6959,6 +7008,7 @@ mod runtime_extension_tests {
             max_tool_attempts: Some(2),
             max_child_runs: Some(1),
             max_total_tokens: None,
+            max_cost_micro_usd: None,
         };
         runtime.attach_budget(&run.id, spec.clone()).await.unwrap();
         runtime.attach_budget(&run.id, spec.clone()).await.unwrap();
@@ -7053,6 +7103,7 @@ mod runtime_extension_tests {
                     max_tool_attempts: None,
                     max_child_runs: None,
                     max_total_tokens: Some(100),
+                    max_cost_micro_usd: None,
                 },
             )
             .await

@@ -22,7 +22,7 @@ const COUNT_PIECE_BYTES: usize = 4096;
 /// Fixed per-message cost for role markers and separators.
 const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
 /// Images are billed by resolution, which is unknown here; this is a deliberately high estimate.
-const IMAGE_TOKENS: u64 = 1_600;
+pub(crate) const IMAGE_TOKENS: u64 = 1_600;
 /// Most recent messages that are never elided or dropped, so the model always sees its latest work.
 const PROTECTED_TAIL_MESSAGES: usize = 4;
 /// Tool output at or below this size is cheaper to keep than to replace with a notice.

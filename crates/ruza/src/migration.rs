@@ -11,7 +11,7 @@ pub(crate) async fn migrate(
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(pool)
         .await?;
-    if (2..=22).contains(&version) {
+    if (2..=23).contains(&version) {
         let columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('calls')")
                 .fetch_all(pool)
@@ -323,7 +323,16 @@ pub(crate) async fn migrate(
             }
             migrate_v22(pool).await?;
         }
-        return validate_v22(pool).await;
+        validate_v22(pool).await?;
+        if version < 23 {
+            if version == 22 {
+                let mut backup = path.as_os_str().to_os_string();
+                backup.push(format!(".pre-v23-{}.sqlite", crate::runtime::token()));
+                crate::workspace_files::backup(pool, Path::new(&backup)).await?;
+            }
+            migrate_v23(pool).await?;
+        }
+        return Ok(());
     }
     if version != 0 {
         return Err(Error::Conflict("unsupported database version".into()));
@@ -842,7 +851,8 @@ pub(crate) async fn migrate(
     migrate_v21(pool).await?;
     validate_v21(pool).await?;
     migrate_v22(pool).await?;
-    validate_v22(pool).await
+    validate_v22(pool).await?;
+    migrate_v23(pool).await
 }
 
 async fn migrate_v3(pool: &SqlitePool) -> Result<()> {
@@ -1965,6 +1975,20 @@ async fn validate_v22(pool: &SqlitePool) -> Result<()> {
             "database v22 thread job structure is incomplete, cannot recover safely".into(),
         ));
     }
+    Ok(())
+}
+
+/// Embeddings were JSON text; they are now the 32-bit floats that the vector extension works with.
+async fn migrate_v23(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin_with(crate::runtime::BEGIN_WRITE).await?;
+    for sql in [
+        "UPDATE message_embeddings SET embedding=vec_f32(embedding) WHERE typeof(embedding)='text'",
+        "UPDATE retrieval_chunks SET embedding=vec_f32(embedding) WHERE typeof(embedding)='text'",
+        "PRAGMA user_version=23",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

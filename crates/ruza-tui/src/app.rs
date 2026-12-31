@@ -238,11 +238,31 @@ pub enum StartMode {
     Thread(String),
 }
 
-/// Token totals reported by `step-finish` events.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Shown when a model stopped because it had used up its output tokens.
+pub const CUT_OFF: &str =
+    "The reply stops here because it reached the output limit (max_output_tokens).";
+
+/// Token and cost totals reported by `step-finish` events.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Usage {
     pub input: u64,
+    /// The part of `input` read from the provider's prompt cache.
+    pub cached: u64,
     pub output: u64,
+    /// Estimated cost in US dollars of the calls with a known price.
+    pub cost: f64,
+    /// Whether some call has no known price, or only a partial one.
+    pub unpriced: bool,
+}
+
+/// An estimated cost for people, such as `~$0.0123`. A `+` marks a sum that misses some calls.
+pub fn cost_label(usd: f64, incomplete: bool) -> String {
+    let more = if incomplete { "+" } else { "" };
+    if usd > 0.0 && usd < 0.0001 {
+        format!("<$0.0001{more}")
+    } else {
+        format!("~${usd:.4}{more}")
+    }
 }
 
 pub struct SlashCommand {
@@ -1771,9 +1791,15 @@ impl App {
                 lines.push(format!("Agent: {target}"));
                 lines.push(format!("Session: {session}"));
                 lines.push(format!(
-                    "Tokens: {} in, {} out",
-                    self.usage.input, self.usage.output
+                    "Tokens: {} in ({} cached), {} out",
+                    self.usage.input, self.usage.cached, self.usage.output
                 ));
+                if self.usage.cost > 0.0 {
+                    lines.push(format!(
+                        "Cost: {}",
+                        cost_label(self.usage.cost, self.usage.unpriced)
+                    ));
+                }
                 self.transcript.push(Entry::Notice(lines.join("\n")));
                 Vec::new()
             }
@@ -2415,6 +2441,14 @@ impl App {
                     .as_u64()
                     .or_else(|| usage["outputTokens"].as_u64())
                     .unwrap_or(0);
+                self.usage.cached += usage["cached_input_tokens"].as_u64().unwrap_or(0);
+                let cost = &usage["cost"];
+                self.usage.cost += cost["total"].as_f64().unwrap_or(0.0);
+                self.usage.unpriced |=
+                    cost["total"].is_null() || cost["incomplete"].as_bool() == Some(true);
+                if payload["finish_reason"] == "length" {
+                    self.transcript.push(Entry::Notice(CUT_OFF.into()));
+                }
             }
             "workflow-step-result" => {
                 let id = payload["id"].as_str().unwrap_or("step");

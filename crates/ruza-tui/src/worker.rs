@@ -7,7 +7,9 @@ use crate::app::{
     AppEvent, COMPACT_PROMPT, Command, PURPOSE_CONTEXT_KEY, RunHistory, SUMMARY_PURPOSE,
     TargetChoice, content_text,
 };
-use ruza_client::{ApiClient, ApiError, ContextWindow, Run, RunEvent, StartRequest, Target};
+use ruza_client::{
+    ApiClient, ApiError, BudgetSpec, ContextWindow, Run, RunEvent, StartRequest, Target,
+};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -30,6 +32,7 @@ pub struct Worker {
     client: ApiClient,
     events: UnboundedSender<AppEvent>,
     context_window: Option<ContextWindow>,
+    budget: Option<BudgetSpec>,
     undo: Option<UndoHook>,
 }
 
@@ -39,6 +42,7 @@ impl Worker {
             client,
             events,
             context_window: None,
+            budget: None,
             undo: None,
         }
     }
@@ -46,6 +50,12 @@ impl Worker {
     /// History window sent with every run; `None` uses the server default.
     pub fn with_context_window(mut self, window: Option<ContextWindow>) -> Self {
         self.context_window = window;
+        self
+    }
+
+    /// Limits applied to each prompt's run and the runs it delegates; `None` sets no limit.
+    pub fn with_budget(mut self, budget: Option<BudgetSpec>) -> Self {
+        self.budget = budget;
         self
     }
 
@@ -122,7 +132,11 @@ impl Worker {
                     context_window: self.context_window.clone(),
                     request_context: None,
                 };
-                match self.client.start(request).await {
+                let started = match self.budget.clone() {
+                    Some(budget) => self.client.start_with_budget(request, budget).await,
+                    None => self.client.start(request).await,
+                };
+                match started {
                     Ok(run) => {
                         self.emit(AppEvent::RunStarted(run.clone()));
                         self.watch(run, 0).await;

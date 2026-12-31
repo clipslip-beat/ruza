@@ -1,7 +1,9 @@
 use futures::StreamExt;
 use std::sync::Arc;
 
-use rig_agent::run::{AgentRun, ModelTurn, RunSpec, prepare_request};
+use rig_agent::run::{
+    AgentRun, InvalidToolCallAction, ModelTurn, ModelTurnOutcome, RunSpec, prepare_request,
+};
 use rig_core::{
     completion::{CompletionRequest, ToolDefinition},
     message::Message,
@@ -22,7 +24,7 @@ use guardrail::{GuardrailState, ReviewPhase, ReviewState};
 /// Synthetic tool name for structured output; the pinned AgentRun value and the advertised request must match.
 const OUTPUT_TOOL: &str = "ruza_final";
 
-fn safe_provider_error(error: rig_core::error::ProviderError) -> Error {
+pub(crate) fn safe_provider_error(error: rig_core::error::ProviderError) -> Error {
     use rig_core::error::ProviderError;
     let status = error
         .provider_response()
@@ -201,7 +203,7 @@ fn context_documents(
     for (kind, raw) in [("memory", memory), ("retrieval", retrieval)] {
         let Some(raw) = raw else { continue };
         size = size.saturating_add(raw.len());
-        if size > 16 * 1024 {
+        if size > crate::memory::MAX_PRIVATE_CONTEXT_BYTES {
             return Err(Error::Invalid("private context exceeds 16KB limit".into()));
         }
         let values: Vec<serde_json::Value> = serde_json::from_str(raw)?;
@@ -897,6 +899,12 @@ impl AgentModel {
         }
     }
 
+    /// `provider/model`, as events and usage totals name the model.
+    fn label(&self) -> String {
+        let (provider, model) = self.provider_model();
+        format!("{provider}/{model}")
+    }
+
     /// Whether the model is locally usable (routed models need credentials unless keyless local).
     pub fn available(&self) -> bool {
         match self {
@@ -1210,6 +1218,7 @@ impl AgentDefinition {
         }
     }
 
+    /// Returns the reply and the [`AgentModel::label`] of the model that gave it.
     async fn stream_model(
         &self,
         prompt: Arc<Message>,
@@ -1218,7 +1227,7 @@ impl AgentDefinition {
         turn: usize,
         effective: Option<EffectiveAgentRequest>,
         sink: StreamSink<'_>,
-    ) -> Result<ModelTurn> {
+    ) -> Result<(ModelTurn, String)> {
         // The caller drops this call at the step timeout; a retry that cannot start by then is not worth waiting for.
         // `None` when the timeout is too long to represent.
         let deadline = tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(
@@ -1244,7 +1253,7 @@ impl AgentDefinition {
         #[cfg(test)]
         if let AgentModel::TestControlled { gate, turn } = &self.model {
             gate.notified().await;
-            return Ok((**turn).clone());
+            return Ok(((**turn).clone(), self.model.label()));
         }
         let mut spec = RunSpec::new();
         spec.preamble = Some(instructions);
@@ -1315,7 +1324,7 @@ impl AgentDefinition {
             if let Some(pipeline) = &stream_pipeline {
                 pipeline.finish(&mut response, &Default::default())?;
             }
-            return Ok(response);
+            return Ok((response, self.model.label()));
         }
         // Fallback models get the same request when the previous model failed before any of its
         // output was published, so no partial reply is ever duplicated.
@@ -1351,7 +1360,7 @@ impl AgentDefinition {
             }
             .await;
             let ModelCallError { error, retry } = match attempt {
-                Ok(turn) => return Ok(turn),
+                Ok(turn) => return Ok((turn, model.label())),
                 Err(failure) => failure,
             };
             if !matches!(error, Error::Provider { .. })
@@ -1642,7 +1651,8 @@ where
         };
         let event = assembler.ingest(&item)?;
         if matches!(event, rig_agent::run::StreamedTurnEvent::InvalidToolCall(_)) {
-            return Err(Error::Invalid("model returned unauthorized tool call".into()).into());
+            // The rest of the reply is still read; `accept_turn` refuses the call.
+            assembler.keep_pending_cut_off();
         }
         if let rig_core::streaming::Item::Event(rig_core::streaming::StreamEvent::Text {
             text,
@@ -1727,6 +1737,33 @@ where
     }
     let _assembled = assembler.finish(&response);
     Ok(turn)
+}
+
+/// Takes in a model's reply. If it calls a tool the agent may not use, none of its calls run: the
+/// model reads why and can answer again. Returns a `ruza-tool-invalid` payload per refused call.
+fn accept_turn(state: &mut AgentRun, turn: ModelTurn) -> Result<Vec<serde_json::Value>> {
+    const MAX_NAME_CHARS: usize = 128;
+    const UNUSABLE: Error = Error::Provider {
+        code: crate::ErrorCode::ProviderError,
+        message: "model response cannot be processed or contains unauthorized tools",
+    };
+    let mut refused = Vec::new();
+    let mut outcome = state.model_response(turn).map_err(|_| UNUSABLE)?;
+    while let ModelTurnOutcome::NeedsResolution(call) = outcome {
+        let tool_id: String = call.tool_name.chars().take(MAX_NAME_CHARS).collect();
+        let reason = format!(
+            "There is no tool `{tool_id}` for you to use. Call only the tools you were given, or answer without one."
+        );
+        refused.push(serde_json::json!({
+            "tool_call_id": call.tool_call_id.map(|id| id.to_string()),
+            "tool_id": tool_id,
+            "reason": reason,
+        }));
+        outcome = state
+            .resolve_invalid_tool_call(InvalidToolCallAction::skip(reason))
+            .map_err(|_| UNUSABLE)?;
+    }
+    Ok(refused)
 }
 
 pub(crate) fn agent_model_snapshot(model: &AgentModel) -> serde_json::Value {
@@ -2590,7 +2627,7 @@ impl crate::Runtime {
             Approval, ApprovalStatus, Message as StoredMessage, RunStatus,
             runtime::{IdKind, decode, encode, now, typed_id},
         };
-        use rig_agent::run::{AgentRunStep, ModelTurnOutcome, PendingToolCall};
+        use rig_agent::run::{AgentRunStep, PendingToolCall};
         use rig_core::{
             message::ToolName,
             tool::{ToolOutput, ToolResult},
@@ -3047,8 +3084,7 @@ impl crate::Runtime {
                     .await?;
                     sqlx::query("UPDATE node_instances SET status=?,revision=revision+1,updated_at=? WHERE id=?").bind(encode(&crate::NodeStatus::Running)?).bind(now()).bind(node_id).execute(&mut *tx).await?;
                     run.status = RunStatus::Running;
-                    let mut step_payload =
-                        json!({"turn":turn,"attempt_id":attempt_id,"node_instance_id":node_id});
+                    let mut step_payload = json!({"turn":turn,"attempt_id":attempt_id,"node_instance_id":node_id,"model":agent.model.label()});
                     if let Some(report) = &context_report {
                         step_payload["context"] = serde_json::to_value(report)?;
                     }
@@ -3190,7 +3226,7 @@ impl crate::Runtime {
                         other => other,
                     };
                     // Preserve the claim until scope cleanup atomically persists the failure.
-                    let mut response = response?;
+                    let (mut response, answered_by) = response?;
                     if has_llm_response {
                         let llm_result = async {
                             let request_row = sqlx::query("SELECT request FROM runs WHERE id=?")
@@ -3259,6 +3295,7 @@ impl crate::Runtime {
                             turn,
                             request_number,
                             candidate: response,
+                            model: Some(answered_by),
                             next_processor: 0,
                             revision: 0,
                         };
@@ -3307,23 +3344,18 @@ impl crate::Runtime {
                     };
                     let usage = serde_json::to_value(response.usage)?;
                     let finish_reason = public_finish_reason(response.finish_reason.as_ref());
-                    let outcome = state.model_response(response);
-                    if outcome.is_err()
-                        || matches!(outcome, Ok(ModelTurnOutcome::NeedsResolution(_)))
-                    {
-                        sqlx::query(
-                            "DELETE FROM agent_attempts WHERE node_instance_id=? AND attempt_id=?",
-                        )
-                        .bind(node_id)
-                        .bind(&attempt_id)
-                        .execute(&self.inner.pool)
-                        .await?;
-                        *owned_attempt.lock().unwrap() = None;
-                        return Err(Error::Provider {
-                            code: crate::ErrorCode::ProviderError,
-                            message: "model response cannot be processed or contains unauthorized tools",
-                        });
-                    }
+                    let refused_calls = match accept_turn(&mut state, response) {
+                        Ok(refused) => refused,
+                        Err(error) => {
+                            sqlx::query("DELETE FROM agent_attempts WHERE node_instance_id=? AND attempt_id=?")
+                                .bind(node_id)
+                                .bind(&attempt_id)
+                                .execute(&self.inner.pool)
+                                .await?;
+                            *owned_attempt.lock().unwrap() = None;
+                            return Err(error);
+                        }
+                    };
                     let mut tx = self
                         .inner
                         .pool
@@ -3361,9 +3393,18 @@ impl crate::Runtime {
                         &mut tx,
                         &mut run,
                         crate::EventKind::StepFinish,
-                        json!({"turn":turn,"attempt_id":attempt_id,"message_id":message_id,"usage":usage,"finish_reason":finish_reason,"node_instance_id":node_id}),
+                        json!({"turn":turn,"attempt_id":attempt_id,"message_id":message_id,"model":answered_by,"usage":usage,"finish_reason":finish_reason,"node_instance_id":node_id}),
                     )
                     .await?;
+                    for refused in refused_calls {
+                        Self::save(
+                            &mut tx,
+                            &mut run,
+                            crate::EventKind::RuzaToolInvalid,
+                            refused,
+                        )
+                        .await?;
+                    }
                     tx.commit().await?;
                     *owned_attempt.lock().unwrap() = None;
                     self.wake();
@@ -3401,6 +3442,63 @@ impl crate::Runtime {
                                 .await?;
                         }
                     }
+                    // Arguments that do not fit go back to the model before anything is recorded,
+                    // put up for approval, or run. The rest of the turn follows in the next round.
+                    let mut unfit = Vec::new();
+                    for pending in &calls {
+                        let PendingToolCall::Execute(exec) = pending else {
+                            continue;
+                        };
+                        let call = exec.tool_call();
+                        let tool_id = call.function.name.as_str();
+                        let input = call.function.arguments_value();
+                        let problem = if scope_delegates
+                            .iter()
+                            .any(|binding| format!("delegate_{}", binding.alias) == tool_id)
+                        {
+                            delegation::delegate_input_problem(&input)
+                        } else if agent.tools.iter().any(|id| id == tool_id) {
+                            scope_tools
+                                .iter()
+                                .find(|tool| tool.definition.id == tool_id)
+                                .and_then(|tool| tool.input_problem(&input))
+                        } else {
+                            None
+                        };
+                        let Some(problem) = problem else { continue };
+                        let recorded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM calls c JOIN agent_call_map m ON m.call_id=c.id WHERE m.node_instance_id=? AND m.turn=? AND m.rig_call_id=?)")
+                            .bind(node_id).bind(saved_turn).bind(call.id.to_string()).fetch_one(&mut *tx).await?;
+                        if !recorded {
+                            unfit.push((exec.clone(), tool_id.to_owned(), problem));
+                        }
+                    }
+                    if !unfit.is_empty() {
+                        for (exec, tool_id, problem) in unfit {
+                            let wire_id = exec.tool_call().id.to_string();
+                            state
+                                .answer(exec.answer(ToolResult::failed(
+                                    rig_core::tool::ToolExecutionError::invalid_args(&problem),
+                                )))
+                                .map_err(|e| Error::Internal(e.to_string()))?;
+                            Self::save(
+                                &mut tx,
+                                &mut run,
+                                crate::EventKind::RuzaToolInvalid,
+                                json!({"tool_call_id":wire_id,"tool_id":tool_id,"reason":problem}),
+                            )
+                            .await?;
+                        }
+                        sqlx::query(
+                            "UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=?",
+                        )
+                        .bind(encode_agent_state(&state)?)
+                        .bind(node_id)
+                        .execute(&mut *tx)
+                        .await?;
+                        tx.commit().await?;
+                        self.wake();
+                        continue;
+                    }
                     // Register all approvals for this turn at once, deciding whether runnable work remains before publishing the suspend boundary.
                     let mut requested_approvals = Vec::new();
                     for pending in &calls {
@@ -3418,7 +3516,7 @@ impl crate::Runtime {
                             let task = input["input"].as_str().ok_or_else(|| {
                                 Error::Invalid("delegation task must be text".into())
                             })?;
-                            if task.len() > 16 * 1024 {
+                            if task.len() > delegation::MAX_TASK_BYTES {
                                 return Err(Error::Invalid(
                                     "delegation task exceeds 16 KiB".into(),
                                 ));
@@ -3769,12 +3867,12 @@ impl crate::Runtime {
                         drop(guard);
                         let mut in_flight = futures::stream::FuturesUnordered::new();
                         for (batch_idx, item) in claimed.iter().enumerate() {
-                            let handler = item.tool.handler.clone();
+                            let tool = item.tool.clone();
                             let context = item.context.clone();
                             let input = item.input.clone();
                             in_flight.push(async move {
                                 let outcome = match std::panic::catch_unwind(
-                                    std::panic::AssertUnwindSafe(|| handler(context, input)),
+                                    std::panic::AssertUnwindSafe(|| tool.run(context, input)),
                                 ) {
                                     Ok(fut) => {
                                         match std::panic::AssertUnwindSafe(fut).catch_unwind().await
@@ -3900,23 +3998,10 @@ impl crate::Runtime {
                             }
                             match results[idx].take() {
                                 None => {
+                                    // Only read-only tools run in a batch.
                                     if aborted_by_stop && !aborted_by_shutdown {
-                                        sqlx::query("UPDATE calls SET status='unknown' WHERE id=? AND status='started' AND current_attempt_id=?")
-                                            .bind(&item.call_id)
-                                            .bind(&item.tool_attempt)
-                                            .execute(&mut *tx)
+                                        Self::cancel_read_in_tx(&mut tx, &mut run, &item.call_id)
                                             .await?;
-                                        Self::sync_attempt(&mut tx, &item.call_id, "unknown", None)
-                                            .await?;
-                                        run.status = RunStatus::OutcomeUnknown;
-                                        has_unknown = true;
-                                        Self::save(
-                                            &mut tx,
-                                            &mut run,
-                                            crate::EventKind::RuzaToolOutcomeUnknown,
-                                            json!({"call_id":item.call_id,"kind":"tool","tool_id":item.tool_id,"input":item.input,"reason":"run stopped while tool execution was in flight"}),
-                                        )
-                                        .await?;
                                     }
                                 }
                                 Some(Ok(mut output)) => {
@@ -4413,7 +4498,7 @@ impl crate::Runtime {
                             )
                             .await
                         }
-                        _ => (tool.handler)(context, input.clone()).await,
+                        _ => tool.run(context, input.clone()).await,
                     };
                     guard = self.inner.gate.lock().await;
                     self.finish_tool_attempt(&call_id, &tool_attempt);

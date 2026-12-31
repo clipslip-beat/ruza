@@ -1856,7 +1856,7 @@ impl crate::Runtime {
             return Ok(());
         }
         let state_access = context.workflow_state.clone();
-        let future = (tool.handler)(context, input.clone());
+        let future = tool.run(context, input.clone());
         let result = if let Some(timeout_ms) = retry.timeout_ms {
             match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), future).await {
                 Ok(result) => result,

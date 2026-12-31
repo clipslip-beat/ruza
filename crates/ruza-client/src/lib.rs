@@ -901,6 +901,10 @@ impl ApiClient {
     pub async fn trace(&self, run_id: &str) -> ApiResult<TraceProjection> {
         self.get(&["v1", "runs", run_id, "trace"]).await
     }
+    /// Tokens and cost of a run and of the runs it started on the server's machine.
+    pub async fn run_usage(&self, run_id: &str) -> ApiResult<RunUsage> {
+        self.get(&["v1", "runs", run_id, "usage"]).await
+    }
     pub async fn export_trace(
         &self,
         run_id: &str,
@@ -1647,6 +1651,9 @@ pub struct BudgetSpec {
     pub max_child_runs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_tokens: Option<u64>,
+    /// Spending limit in millionths of a US dollar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_micro_usd: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2156,6 +2163,47 @@ pub struct SpanRecord {
     pub status: String,
     #[serde(default)]
     pub usage: Option<Value>,
+}
+/// Summed tokens and cost; lower bounds when a call is unreported or unpriced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageTotals {
+    pub calls: u64,
+    pub unreported_calls: u64,
+    /// All input tokens, cached ones included.
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// All output tokens, reasoning included.
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    /// Estimate in US dollars, or `None` when no call has a known price.
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    pub unpriced_calls: u64,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(flatten)]
+    pub totals: UsageTotals,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunUsageEntry {
+    pub run_id: String,
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    #[serde(flatten)]
+    pub totals: UsageTotals,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunUsage {
+    pub run_id: String,
+    pub total: UsageTotals,
+    pub models: Vec<ModelUsage>,
+    pub runs: Vec<RunUsageEntry>,
+    /// Delegations to other machines, whose usage is not included.
+    pub remote_children: u64,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TraceProjection {
@@ -3527,6 +3575,23 @@ mod tests {
             "created_at": "now",
             "updated_at": "now"
         });
+        let totals = json!({
+            "calls": 2, "unreported_calls": 0, "input_tokens": 200, "cached_input_tokens": 90,
+            "cache_write_tokens": 5, "output_tokens": 12, "reasoning_tokens": 0,
+            "cost_usd": 0.25, "unpriced_calls": 1
+        });
+        let entry = |key: &str, value: Value| {
+            let mut entry = totals.clone();
+            entry[key] = value;
+            entry
+        };
+        let usage_json = json!({
+            "run_id": "run-1",
+            "total": totals,
+            "models": [entry("model", json!("anthropic/claude"))],
+            "runs": [entry("run_id", json!("run-1"))],
+            "remote_children": 0
+        });
         let trace_json = json!({
             "run_id": "run-1",
             "through_seq": 4,
@@ -3598,6 +3663,7 @@ mod tests {
                 ),
                 (200, json!({"nodes": [node_json]})),
                 (200, trace_json),
+                (200, usage_json),
                 (200, json!({"exported": 3, "skipped_open": 0})),
                 (200, json!({"draft": draft_json.clone()})),
                 (200, draft_json),
@@ -3673,6 +3739,11 @@ mod tests {
         assert_eq!(exact.value, 1.0);
         assert_eq!(client.nodes("run-1").await.unwrap()[0].id, "nod-1");
         assert_eq!(client.trace("run-1").await.unwrap().spans.len(), 1);
+        let usage = client.run_usage("run-1").await.unwrap();
+        assert_eq!(usage.total.cost_usd, Some(0.25));
+        assert_eq!(usage.models[0].model.as_deref(), Some("anthropic/claude"));
+        assert_eq!(usage.models[0].totals.cached_input_tokens, 90);
+        assert_eq!(usage.runs[0].totals, usage.total);
         let report = client
             .export_trace("run-1", Some("http://127.0.0.1:4318"))
             .await
@@ -3717,10 +3788,10 @@ mod tests {
         let expected_exact = json!({"scorer_id":"exact","expected":"expected"});
         assert_eq!(requests[16].body, expected_exact);
         let expected_export = json!({"endpoint":"http://127.0.0.1:4318"});
-        assert_eq!(requests[19].body, expected_export);
+        assert_eq!(requests[20].body, expected_export);
         let expected_draft = "PUT /v1/config/agents/custom-agent/draft HTTP/1.1";
-        assert_eq!(requests[21].path, expected_draft);
+        assert_eq!(requests[22].path, expected_draft);
         let expected_preview = "POST /v1/config/agents/custom-agent/preview HTTP/1.1";
-        assert_eq!(requests[23].path, expected_preview);
+        assert_eq!(requests[24].path, expected_preview);
     }
 }

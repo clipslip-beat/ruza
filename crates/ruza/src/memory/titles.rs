@@ -5,7 +5,10 @@
 //! title. A title a person set is never replaced: the placeholder check runs again in the
 //! transaction that applies the generated title, and each thread gets at most one title job.
 
-use super::compaction::{insert_job_thread, run_job_agent};
+use super::{
+    compaction::{insert_job_thread, run_job_agent},
+    plain_text,
+};
 use crate::{Error, Registry, Result, Run, RunStatus, Runtime, Thread, config::ModelRef};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -82,13 +85,6 @@ pub(crate) fn register_agent(registry: &mut Registry, config: &ThreadTitleConfig
     )
 }
 
-fn text_of(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
-}
-
 /// Whether `title` is something an interface filled in rather than a name a person chose.
 fn is_placeholder(title: &str, first_message: Option<&str>) -> bool {
     let title = title.trim().trim_end_matches('…').trim();
@@ -161,9 +157,9 @@ pub(crate) async fn enqueue_in_tx(
     if !is_placeholder(&thread.title, first_message.as_deref()) {
         return Ok(());
     }
-    let mut input = format!("User: {}\n", text_of(&run.input));
+    let mut input = format!("User: {}\n", plain_text(&run.input).0);
     if let Some(output) = &run.output {
-        input.push_str(&format!("Assistant: {}\n", text_of(output)));
+        input.push_str(&format!("Assistant: {}\n", plain_text(output).0));
     }
     let input: String = input.chars().take(MAX_INPUT_CHARS).collect();
     let key = format!("title:{}", run.thread_id);
@@ -195,7 +191,7 @@ async fn first_user_message(db: &mut SqliteConnection, thread_id: &str) -> Resul
     .fetch_optional(&mut *db)
     .await?;
     row.map(|raw| {
-        crate::runtime::decode::<crate::Message>(&raw).map(|message| text_of(&message.content))
+        crate::runtime::decode::<crate::Message>(&raw).map(|message| plain_text(&message.content).0)
     })
     .transpose()
 }

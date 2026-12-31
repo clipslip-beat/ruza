@@ -47,7 +47,7 @@ async fn v17_upgrade_preserves_identity_and_private_backup_across_reopens() {
             .fetch_one(&pool)
             .await
             .unwrap(),
-        22
+        23
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
@@ -184,7 +184,7 @@ async fn v18_rejects_missing_index_and_relaxed_table_constraints() {
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            22
+            23
         );
         pool.close().await;
     }
@@ -240,7 +240,7 @@ async fn older_extension_baselines_can_upgrade_and_reopen_repeatedly() {
                     .fetch_one(&pool)
                     .await
                     .unwrap(),
-                22
+                23
             );
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("SELECT count(*) FROM background_tasks")

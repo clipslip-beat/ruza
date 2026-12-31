@@ -64,6 +64,27 @@ pub(crate) fn validate(schema: &Value, value: &Value) -> Result<()> {
         .map_err(|_| Error::Invalid("data does not conform to JSON Schema".into()))
 }
 
+/// Why `value` does not fit `schema`, for the model that wrote it: a few reasons with their paths,
+/// without repeating the values. Empty when the schema has no objection.
+pub(crate) fn describe_mismatch(schema: &Value, value: &Value) -> String {
+    const MAX_REASONS: usize = 5;
+    const MAX_REASON_CHARS: usize = 400;
+    let Ok(validator) = compile_cached(schema) else {
+        return String::new();
+    };
+    let reasons: Vec<String> = validator
+        .iter_errors(value)
+        .take(MAX_REASONS)
+        .map(|error| {
+            let path = error.instance_path.as_str();
+            let at = if path.is_empty() { "arguments" } else { path };
+            let reason = format!("{at}: {}", error.masked());
+            reason.chars().take(MAX_REASON_CHARS).collect()
+        })
+        .collect();
+    reasons.join("; ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +164,33 @@ mod tests {
                 .unwrap_err();
             assert!(!error.to_string().contains("private-secret-value"));
         }
+    }
+
+    #[test]
+    fn a_mismatch_names_places_and_expectations_but_not_values() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "quantity": {"type": "integer"},
+                "size": {"enum": ["small", "large"]}
+            },
+            "required": ["quantity", "address"]
+        });
+        let text = describe_mismatch(
+            &schema,
+            &json!({"quantity": "secret-1", "size": "secret-2"}),
+        );
+        for part in ["/quantity", "integer", "/size", "small", "address"] {
+            assert!(text.contains(part), "{part} is missing: {text}");
+        }
+        assert!(!text.contains("secret"), "{text}");
+        assert_eq!(
+            describe_mismatch(&schema, &json!({"quantity": 1, "address": ""})),
+            ""
+        );
+        let many: Vec<Value> = (0..1000).map(|_| json!("x")).collect();
+        let text = describe_mismatch(&json!({"items": {"type": "integer"}}), &json!(many));
+        assert!(text.len() < 1000, "{text}");
     }
 
     #[cfg(unix)]

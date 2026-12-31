@@ -377,6 +377,96 @@ impl Default for ContextWindow {
     }
 }
 
+/// Encoded size limit of the memory and retrieved text that one run is given.
+pub(crate) const MAX_PRIVATE_CONTEXT_BYTES: usize = 16 * 1024;
+
+/// What an image counts for in a character budget. The length of its encoded data says nothing
+/// about what it costs a model; this matches the token estimate for images at four characters each.
+const IMAGE_CHARS: usize = 6_400;
+
+/// Image data one history window may carry, so that requests and stored snapshots stay bounded.
+/// Any single message fits: this is also the limit of an agent input.
+const MAX_WINDOW_IMAGE_BYTES: usize = crate::runtime::MAX_AGENT_INPUT_BYTES;
+
+/// The parts of multimodal content, or `None` when `content` is plain text or other JSON.
+fn content_parts(content: &serde_json::Value) -> Option<&[serde_json::Value]> {
+    let parts = content.as_array().filter(|parts| !parts.is_empty())?;
+    parts
+        .iter()
+        .all(|part| is_image(part) || part["type"] == "text" && part["text"].is_string())
+        .then_some(parts)
+}
+
+fn is_image(part: &serde_json::Value) -> bool {
+    part["type"] == "image"
+}
+
+/// Message content for models that read it as text, and how many images it had. Each image is
+/// replaced by `[image]`: its encoded data would only be noise.
+pub(crate) fn plain_text(content: &serde_json::Value) -> (String, u64) {
+    if let Some(text) = content.as_str() {
+        return (text.to_owned(), 0);
+    }
+    let Some(parts) = content_parts(content) else {
+        return (content.to_string(), 0);
+    };
+    let texts: Vec<&str> = parts
+        .iter()
+        .map(|part| part["text"].as_str().unwrap_or("[image]"))
+        .collect();
+    let images = parts.iter().filter(|part| is_image(part)).count();
+    (texts.join("\n"), images as u64)
+}
+
+/// Fills a history window from the newest message back.
+pub(crate) struct WindowBudget {
+    max_chars: usize,
+    pub(crate) chars: usize,
+    image_bytes: usize,
+}
+
+impl WindowBudget {
+    pub(crate) fn new(max_chars: usize) -> Self {
+        Self {
+            max_chars,
+            chars: 0,
+            image_bytes: 0,
+        }
+    }
+
+    /// Counts a message in and returns true when it still fits.
+    pub(crate) fn admit(&mut self, content: &serde_json::Value) -> Result<bool> {
+        let length = |value: &serde_json::Value| value.to_string().chars().count();
+        let mut image_bytes = 0;
+        let size = match content_parts(content) {
+            None => length(content),
+            Some(parts) => parts
+                .iter()
+                .map(|part| {
+                    let length = length(part);
+                    if is_image(part) {
+                        image_bytes += length;
+                        length.min(IMAGE_CHARS)
+                    } else {
+                        length
+                    }
+                })
+                .sum(),
+        };
+        let chars = self
+            .chars
+            .checked_add(size)
+            .ok_or_else(|| Error::Invalid("message window budget overflow".into()))?;
+        let image_bytes = self.image_bytes.saturating_add(image_bytes);
+        if chars > self.max_chars || image_bytes > MAX_WINDOW_IMAGE_BYTES {
+            return Ok(false);
+        }
+        self.chars = chars;
+        self.image_bytes = image_bytes;
+        Ok(true)
+    }
+}
+
 /// Retains the most recent complete messages that satisfy both the message count and character budgets.
 pub fn window_messages(mut messages: Vec<Message>, window: ContextWindow) -> Result<Vec<Message>> {
     if window.last_messages == 0 && window.max_chars == 0 {
@@ -385,20 +475,15 @@ pub fn window_messages(mut messages: Vec<Message>, window: ContextWindow) -> Res
     if window.last_messages == 0 || window.max_chars == 0 {
         return Err(Error::Invalid("invalid message window parameters".into()));
     }
-    let mut chars = 0usize;
+    let mut budget = WindowBudget::new(window.max_chars);
     let mut keep = 0usize;
     for message in messages.iter().rev().take(window.last_messages) {
-        let size = message.content.to_string().chars().count();
-        let total = chars
-            .checked_add(size)
-            .ok_or_else(|| Error::Invalid("message window budget overflow".into()))?;
-        if total > window.max_chars {
+        if !budget.admit(&message.content)? {
             if keep == 0 {
                 return Err(Error::ContextBudgetExceeded);
             }
             break;
         }
-        chars = total;
         keep += 1;
     }
     let start = messages.len() - keep;
@@ -531,20 +616,15 @@ impl Runtime {
                 .bind(limit)
                 .fetch(&self.inner.pool);
         let mut messages = Vec::new();
-        let mut chars = 0usize;
+        let mut budget = WindowBudget::new(window.max_chars);
         while let Some(row) = rows.try_next().await? {
             let message: Message = crate::runtime::decode(row.get(0))?;
-            let size = message.content.to_string().chars().count();
-            let total = chars
-                .checked_add(size)
-                .ok_or_else(|| Error::Invalid("message window budget overflow".into()))?;
-            if total > window.max_chars {
+            if !budget.admit(&message.content)? {
                 if messages.is_empty() {
                     return Err(Error::ContextBudgetExceeded);
                 }
                 break;
             }
-            chars = total;
             messages.push(message);
         }
         messages.reverse();
@@ -556,6 +636,39 @@ impl Runtime {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn plain_text_names_images_and_keeps_other_json() {
+        let image = json!({"type": "image", "data": "aGVsbG8=", "media_type": "image/png"});
+        let text = json!({"type": "text", "text": "look"});
+        for (content, expected) in [
+            (json!("hi"), ("hi", 0)),
+            (json!([text, image, image]), ("look\n[image]\n[image]", 2)),
+            (json!({"type": "image"}), (r#"{"type":"image"}"#, 0)),
+            (json!([1, 2]), ("[1,2]", 0)),
+            (json!([]), ("[]", 0)),
+        ] {
+            assert_eq!(plain_text(&content), (expected.0.to_owned(), expected.1));
+        }
+    }
+
+    #[test]
+    fn a_window_counts_an_image_once_and_never_above_its_length() {
+        let image =
+            |bytes: usize| json!([{"type": "image", "data": "A".repeat(bytes), "media_type": "x"}]);
+        let mut budget = WindowBudget::new(IMAGE_CHARS + 100);
+        assert!(budget.admit(&image(1_000_000)).unwrap());
+        assert_eq!(budget.chars, IMAGE_CHARS);
+        assert!(
+            budget.admit(&image(10)).unwrap(),
+            "a tiny image costs little"
+        );
+        assert!(!budget.admit(&image(1_000)).unwrap());
+        // Text keeps its length, quotes included, and a refused message costs nothing.
+        let left = budget.max_chars - budget.chars;
+        assert!(budget.admit(&json!("a".repeat(left - 2))).unwrap());
+        assert_eq!(budget.chars, budget.max_chars);
+    }
 
     fn policy() -> WorkingMemoryPolicy {
         WorkingMemoryPolicy {

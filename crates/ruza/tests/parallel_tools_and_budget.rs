@@ -169,6 +169,83 @@ struct ConfigPathInput {
 }
 
 #[tokio::test]
+async fn stopping_a_run_while_it_reads_leaves_nothing_to_settle() {
+    for reads in [1, 2] {
+        stop_while_reading(reads).await;
+    }
+}
+
+async fn stop_while_reading(reads: u32) {
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let signal = started.clone();
+    let mut registry = Registry::new();
+    registry
+        .register_async_tool::<Value, Value, _, _>("read", "1", false, move |_, _| {
+            let signal = signal.clone();
+            async move {
+                signal.add_permits(1);
+                std::future::pending().await
+            }
+        })
+        .unwrap();
+    registry.set_tool_read_only("read", "1", true).unwrap();
+    let mut turn = ScriptedTurn::text("reading");
+    for index in 0..reads {
+        turn = turn.with_tool_call(format!("call-{index}"), "read", json!({}));
+    }
+    let turns = vec![turn];
+    registry
+        .register_agent(
+            AgentDefinition::new("reader", "1", AgentModel::Scripted { turns })
+                .with_tools(["read"]),
+        )
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(dir.path().join("db"), registry)
+        .await
+        .unwrap();
+    let thread = runtime.create_thread(None, None).await.unwrap();
+    let request = |id: &str| {
+        StartRun::new(
+            id,
+            &thread.id,
+            Target::new(TargetKind::Agent, "reader"),
+            json!("read"),
+        )
+    };
+    let run = runtime.start(request("stopped")).await.unwrap();
+    let all = started.acquire_many(reads);
+    tokio::time::timeout(Duration::from_secs(10), all)
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    runtime.cancel(&run.id).await.unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let run = runtime.get_run(&run.id).await.unwrap();
+            if !matches!(run.status, RunStatus::Waiting | RunStatus::Running) {
+                return run;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(stopped.status, RunStatus::Canceled, "{stopped:?}");
+    assert!(stopped.unknown_calls.is_empty());
+    let events = runtime.events(&run.id, 0, 100).await.unwrap().events;
+    let results: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind() == Some(EventKind::ToolResult))
+        .map(|event| &event.payload["error"]["code"])
+        .collect();
+    assert_eq!(results, vec!["canceled"; reads as usize]);
+    // The thread takes the next message at once.
+    runtime.start(request("next")).await.unwrap();
+}
+
+#[tokio::test]
 async fn known_tool_failure_records_tool_error_and_lets_agent_self_correct_to_success() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("known_tool_failure.sqlite");

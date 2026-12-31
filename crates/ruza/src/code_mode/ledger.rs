@@ -344,8 +344,8 @@ impl super::execution::Host {
         let tool = tool.expect("validated host tool");
         let mut context = self.context.clone();
         context.tool_call_id = id.clone();
-        let future = std::panic::AssertUnwindSafe(async { (tool.handler)(context, input).await })
-            .catch_unwind();
+        let future =
+            std::panic::AssertUnwindSafe(async { tool.run(context, input).await }).catch_unwind();
         let result = tokio::select! {
             biased;
             _ = self.context.cancelled() => Err(Error::Internal("host tool cancelled after dispatch".into())),
@@ -650,11 +650,11 @@ impl super::execution::Host {
                 let (_, id, tool, input) = &fresh_jobs[job_idx];
                 let mut context = base_context.clone();
                 context.tool_call_id = id.clone();
-                let handler = tool.handler.clone();
+                let tool = tool.clone();
                 let input = input.clone();
                 join_set.spawn(async move {
                     let future =
-                        std::panic::AssertUnwindSafe(async { (handler)(context.clone(), input).await })
+                        std::panic::AssertUnwindSafe(async { tool.run(context.clone(), input).await })
                             .catch_unwind();
                     let result = tokio::select! {
                         biased;
