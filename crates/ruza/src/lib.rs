@@ -11,7 +11,7 @@
 //! | Workflows | [`Workflow`], [`WorkflowNode`], [`TypedChain`], [`WorkflowState`] |
 //! | Token budgets, conversation compaction | [`context`], [`ContextBudget`], [`memory::ConversationCompactionConfig`] |
 //! | Built-in input and output processors | [`processors::builtin`] |
-//! | Input moderation | [`InputModeration`], [`ProcessorRegistry::register_input_review`] |
+//! | Input moderation | [`InputModeration`], [`processors::ProcessorRegistry::register_input_review`] |
 //! | Tool search for large tool sets | [`ToolSearch`], [`tool_search`] |
 //! | Thread titles | [`memory::ThreadTitleConfig`] |
 //! | Working memory, observation notes, recall | [`memory`] |

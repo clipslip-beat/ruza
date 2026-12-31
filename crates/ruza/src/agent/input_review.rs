@@ -39,7 +39,7 @@ impl InputModeration {
 impl Registry {
     /// Registers a model as an input reviewer, attached through
     /// [`AgentDefinition::with_input_processors`] like those of
-    /// [`register_input_review`](crate::ProcessorRegistry::register_input_review).
+    /// [`register_input_review`](crate::processors::ProcessorRegistry::register_input_review).
     ///
     /// The model receives the whole input, images included, and answers allow or refuse. Its tokens
     /// and cost count toward the run's usage and budget. Without a verdict, because the model
