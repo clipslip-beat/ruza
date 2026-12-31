@@ -259,7 +259,7 @@ pub(super) fn compile_scorers(scorers: &[Scorer]) -> Result<Vec<CompiledScorer>>
 
 pub(super) struct BuiltinEvalContext<'a> {
     pub runtime: &'a Runtime,
-    pub run_id: Option<&'a str>,
+    pub run_id: Option<&'a crate::RunId>,
     pub output: &'a Value,
     pub expected: &'a Value,
 }
@@ -695,7 +695,7 @@ fn json_value_matches(
     }
 }
 
-async fn committed_tool_sequence(runtime: &Runtime, run_id: &str) -> Result<Vec<String>> {
+async fn committed_tool_sequence(runtime: &Runtime, run_id: &crate::RunId) -> Result<Vec<String>> {
     let names: Vec<String> = sqlx::query_scalar(
         "SELECT c.tool_id FROM calls c LEFT JOIN node_instances n ON n.id=c.node_instance_id WHERE c.run_id=? AND c.status IN ('completed','failed') ORDER BY COALESCE(n.rowid,c.rowid), COALESCE(c.turn_id,0), COALESCE(c.call_index,c.step_index), c.rowid",
     )
@@ -707,7 +707,7 @@ async fn committed_tool_sequence(runtime: &Runtime, run_id: &str) -> Result<Vec<
 
 async fn evaluate_tool_trajectory(
     runtime: &Runtime,
-    run_id: &str,
+    run_id: &crate::RunId,
     expected_tools: &[String],
     exact_order: bool,
 ) -> Result<ScorerOutcome> {
@@ -806,7 +806,7 @@ fn span_total_tokens(span: &SpanRecord) -> Option<u64> {
 
 async fn evaluate_budget(
     runtime: &Runtime,
-    run_id: &str,
+    run_id: &crate::RunId,
     max_tool_calls: Option<usize>,
     max_total_tokens: Option<u64>,
 ) -> Result<ScorerOutcome> {

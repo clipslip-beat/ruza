@@ -93,7 +93,7 @@ fn changed_registry() -> Registry {
     registry
 }
 
-async fn until(runtime: &Runtime, id: &str, status: RunStatus) -> Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) -> Run {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -136,7 +136,7 @@ async fn interrupted(database: &Path, effects: &Effects) -> [Run; 2] {
     runs.try_into().unwrap()
 }
 
-fn call(run: &Run) -> &str {
+fn call(run: &Run) -> &ruza::CallId {
     assert_eq!(run.unknown_calls.len(), 1);
     &run.unknown_calls[0].call_id
 }

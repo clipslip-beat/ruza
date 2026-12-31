@@ -159,7 +159,7 @@ pub struct EvalScore {
     #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]
-    pub judge_run_id: Option<String>,
+    pub judge_run_id: Option<crate::RunId>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ScorerError {
@@ -210,16 +210,16 @@ pub struct JudgeRun {
     pub scorer_id: String,
     pub scorer_version: String,
     pub agent: DefinitionRef,
-    pub thread_id: String,
+    pub thread_id: crate::ThreadId,
     pub request_id: String,
-    pub run_id: Option<String>,
+    pub run_id: Option<crate::RunId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ExperimentCase {
     pub case_id: String,
-    pub thread_id: String,
-    pub run_id: Option<String>,
+    pub thread_id: crate::ThreadId,
+    pub run_id: Option<crate::RunId>,
     pub input: Value,
     pub expected: Value,
     pub output: Option<Value>,
@@ -479,7 +479,7 @@ impl Runtime {
             .into_iter()
             .map(|case| ExperimentCase {
                 case_id: case.id.clone(),
-                thread_id: typed_id(IdKind::Thread),
+                thread_id: typed_id(IdKind::Thread).into(),
                 run_id: None,
                 input: case.input,
                 expected: case.expected,
@@ -500,7 +500,7 @@ impl Runtime {
                                 scorer_id: scorer.id.clone(),
                                 scorer_version: scorer.version.clone(),
                                 agent: agent.clone(),
-                                thread_id: typed_id(IdKind::Thread),
+                                thread_id: typed_id(IdKind::Thread).into(),
                                 request_id: format!("eval-judge:{}", typed_id(IdKind::Request)),
                                 run_id: None,
                             })
@@ -1027,7 +1027,7 @@ enum ScoreProgress {
 }
 
 enum JudgeOutcome {
-    Completed(Value, String),
+    Completed(Value, crate::RunId),
     Failed(Error),
     Blocked,
     Interrupted,
@@ -1167,7 +1167,7 @@ async fn score_case(
             _ => {
                 let ctx = scorers::BuiltinEvalContext {
                     runtime,
-                    run_id: case.run_id.as_deref(),
+                    run_id: case.run_id.as_ref(),
                     output: &output,
                     expected: &case.expected,
                 };

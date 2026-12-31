@@ -240,7 +240,7 @@ impl crate::Runtime {
 
     async fn reconcile_agent_child_run(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        run_id: &str,
+        run_id: &crate::RunId,
     ) -> Result<()> {
         use crate::runtime::{decode, encode};
         let data: String = sqlx::query_scalar("SELECT data FROM runs WHERE id=?")

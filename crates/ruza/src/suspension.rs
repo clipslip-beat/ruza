@@ -86,7 +86,7 @@ pub enum WaitStatus {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WaitRecord {
     pub id: String,
-    pub run_id: String,
+    pub run_id: crate::RunId,
     pub node_instance_id: String,
     pub definition_ref: DefinitionRef,
     pub condition: WaitCondition,
@@ -110,9 +110,9 @@ pub enum ToolSuspensionStatus {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ToolSuspension {
     pub id: String,
-    pub run_id: String,
+    pub run_id: crate::RunId,
     pub node_instance_id: String,
-    pub call_id: String,
+    pub call_id: crate::CallId,
     pub tool_id: String,
     pub prompt: String,
     pub resume_schema: Value,
@@ -212,7 +212,7 @@ pub enum SuspensionReason {
     },
     ToolInput {
         suspension_id: String,
-        call_id: String,
+        call_id: crate::CallId,
         tool_id: String,
         prompt: String,
         resume_schema: Value,
@@ -622,7 +622,7 @@ pub(crate) async fn create_sleep_in_tx(
 
 async fn record_resume_request(
     tx: &mut WriteTxn<'_>,
-    run_id: &str,
+    run_id: &crate::RunId,
     wait_id: &str,
     request: &ResumeRequest,
 ) -> Result<()> {
@@ -701,7 +701,11 @@ async fn drain_early_signals(
 
 impl Runtime {
     /// Queries pending input wait tickets for a run.
-    pub async fn waits(&self, run_id: &str, pending_only: bool) -> Result<Vec<WaitRecord>> {
+    pub async fn waits(
+        &self,
+        run_id: &crate::RunId,
+        pending_only: bool,
+    ) -> Result<Vec<WaitRecord>> {
         self.get_run(run_id).await?;
         let rows = if pending_only {
             sqlx::query("SELECT * FROM waits WHERE run_id=? AND status=? ORDER BY created_seq")
@@ -719,7 +723,7 @@ impl Runtime {
     }
 
     /// Submits input by run and step; receipt, consumption result, and events commit in the same transaction.
-    pub async fn resume(&self, run_id: &str, request: ResumeRequest) -> Result<Run> {
+    pub async fn resume(&self, run_id: &crate::RunId, request: ResumeRequest) -> Result<Run> {
         request.validate()?;
         let mut tx = self.write_tx().await?;
         if self.inner.shutdown.is_cancelled() {
@@ -805,7 +809,7 @@ impl Runtime {
     /// Admits a durable signal; a single signal consumes at most the earliest wait with the same name, returning the record itself.
     pub async fn ruza_signal(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
         signal_id: &str,
         name: &str,
         payload: Value,
@@ -825,7 +829,7 @@ impl Runtime {
     /// Wait to match in `seq` FIFO order. Same `signal_id` with identical record is idempotent; differing records conflict.
     pub async fn ruza_submit_signal(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
         request: crate::harness::signal::SignalRequest,
     ) -> Result<crate::harness::signal::SignalAck> {
         use crate::harness::signal::{
@@ -927,7 +931,7 @@ impl Runtime {
     /// Lists all signals for a run in admission order.
     pub async fn ruza_signals(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
     ) -> Result<Vec<crate::harness::signal::SignalRecord>> {
         self.get_run(run_id).await?;
         let mut db = self.inner.pool.acquire().await?;
@@ -982,8 +986,8 @@ impl Runtime {
     /// Reads the durable tool-level suspension record for a specific call, if any.
     pub async fn get_tool_suspension(
         &self,
-        run_id: &str,
-        call_id: &str,
+        run_id: &crate::RunId,
+        call_id: &crate::CallId,
     ) -> Result<Option<ToolSuspension>> {
         self.get_run(run_id).await?;
         let row = sqlx::query("SELECT ts.id,ts.run_id,ts.node_instance_id,ts.call_id,c.tool_id,ts.prompt,ts.resume_schema,ts.suspend_data,ts.status,ts.resume_payload,ts.created_at,ts.resumed_at FROM tool_suspensions ts JOIN calls c ON c.id=ts.call_id AND c.run_id=ts.run_id WHERE ts.run_id=? AND ts.call_id=?")
@@ -997,8 +1001,8 @@ impl Runtime {
     /// Durably suspends an active tool call awaiting typed user input, or returns the resumed record on replay.
     pub async fn suspend_tool_call(
         &self,
-        run_id: &str,
-        call_id: &str,
+        run_id: &crate::RunId,
+        call_id: &crate::CallId,
         prompt: impl Into<String>,
         resume_schema: Value,
         suspend_data: Value,
@@ -1180,8 +1184,8 @@ impl Runtime {
     /// Validates and consumes a pending tool-level suspension ticket, scheduling tool re-entry.
     pub async fn resume_tool_call(
         &self,
-        run_id: &str,
-        call_id: &str,
+        run_id: &crate::RunId,
+        call_id: &crate::CallId,
         request_id: &str,
         payload: Value,
     ) -> Result<Run> {
@@ -1207,7 +1211,7 @@ impl Runtime {
         .fetch_all(tx.db())
         .await?;
         for row in resumed_rows {
-            let saved_call_id: String = row.get(0);
+            let saved_call_id: crate::CallId = row.get(0);
             let raw: String = row.get(1);
             let (saved_request_id, saved_payload) = decode_tool_resume_payload(&raw)?;
             if saved_request_id.as_deref() == Some(request_id) {
@@ -1311,7 +1315,10 @@ impl Runtime {
     }
 }
 
-async fn cancel_rows(db: &mut sqlx::SqliteConnection, run_id: &str) -> Result<Vec<String>> {
+async fn cancel_rows(
+    db: &mut sqlx::SqliteConnection,
+    run_id: &crate::RunId,
+) -> Result<Vec<String>> {
     // Quiesced scripts have no in-flight side effects and must never be dispatched after a stop.
     sqlx::query("UPDATE code_mode_calls SET status='rejected',error='run stopped before dispatch',updated_at=? WHERE run_id=? AND status IN ('pending','approved')")
         .bind(crate::runtime::now()).bind(run_id).execute(&mut *db).await?;
@@ -1353,7 +1360,7 @@ async fn cancel_rows(db: &mut sqlx::SqliteConnection, run_id: &str) -> Result<Ve
     for row in tool_rows {
         let suspension_id: String = row.get(0);
         let node_id: String = row.get(1);
-        let call_id: String = row.get(2);
+        let call_id: crate::CallId = row.get(2);
         let node_kind: NodeKind = decode(row.get(3))?;
         sqlx::query(
             "UPDATE tool_suspensions SET status='cancelled' WHERE id=? AND status='pending'",

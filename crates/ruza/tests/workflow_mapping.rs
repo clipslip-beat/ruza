@@ -78,7 +78,7 @@ fn registry(calls: Arc<AtomicUsize>) -> Registry {
     registry
 }
 
-async fn until(runtime: &Runtime, id: &str, status: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

@@ -79,10 +79,13 @@ async fn v19_history_survives_upgrade_and_reopens_without_replay() {
     fixture(&path).await.close().await;
     for _ in 0..3 {
         let runtime = Runtime::open(&path, Registry::new()).await.unwrap();
-        let records = runtime.list_code_mode_calls("run", None).await.unwrap();
+        let records = runtime
+            .list_code_mode_calls(&"run".into(), None)
+            .await
+            .unwrap();
         assert_eq!(records.len(), 5);
         assert_eq!(
-            runtime.get_run("run").await.unwrap().output,
+            runtime.get_run(&"run".into()).await.unwrap().output,
             Some(json!("historical"))
         );
         close(runtime, &path).await;

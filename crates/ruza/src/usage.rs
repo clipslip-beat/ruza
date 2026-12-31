@@ -96,9 +96,9 @@ pub struct ModelUsage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RunUsageEntry {
-    pub run_id: String,
+    pub run_id: crate::RunId,
     /// The run that delegated or started this one; `None` for the requested run.
-    pub parent_run_id: Option<String>,
+    pub parent_run_id: Option<crate::RunId>,
     #[serde(flatten)]
     pub totals: UsageTotals,
 }
@@ -107,7 +107,7 @@ pub struct RunUsageEntry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RunUsage {
-    pub run_id: String,
+    pub run_id: crate::RunId,
     /// The requested run together with its delegated and background runs, at any depth.
     pub total: UsageTotals,
     /// `total` split by the model that answered, in order of first use.
@@ -123,7 +123,7 @@ impl Runtime {
     ///
     /// Works at any time, also while the run is active and for runs without a budget. Background
     /// work that belongs to the thread, such as conversation summaries, is not included.
-    pub async fn get_run_usage(&self, run_id: &str) -> Result<RunUsage> {
+    pub async fn get_run_usage(&self, run_id: &crate::RunId) -> Result<RunUsage> {
         // One read transaction, so that parents and children come from the same moment.
         let mut tx = self.inner.pool.begin().await?;
         if sqlx::query("SELECT id FROM runs WHERE id=?")
@@ -157,7 +157,7 @@ impl Runtime {
             }
             usage.total.add(&totals);
 
-            let mut children: Vec<String> = Vec::new();
+            let mut children: Vec<crate::RunId> = Vec::new();
             for row in sqlx::query(
                 "SELECT data FROM child_invocations WHERE parent_run_id=? ORDER BY rowid",
             )
@@ -173,7 +173,7 @@ impl Runtime {
                 }
             }
             children.extend(
-                sqlx::query_scalar::<_, String>(
+                sqlx::query_scalar::<_, crate::RunId>(
                     "SELECT t.run_id FROM background_tasks b JOIN tasks t ON t.id=b.task_id WHERE b.parent_run_id=? AND t.run_id IS NOT NULL ORDER BY b.rowid",
                 )
                 .bind(&id)
@@ -198,7 +198,7 @@ impl Runtime {
 /// The model calls of one run in the order they started, each with its model name.
 async fn model_calls(
     db: &mut sqlx::SqliteConnection,
-    run_id: &str,
+    run_id: &crate::RunId,
 ) -> Result<Vec<(Option<String>, UsageTotals)>> {
     let rows = sqlx::query(
         "SELECT data FROM events WHERE run_id=? AND json_extract(data,'$.type') IN (?,?) ORDER BY seq",
@@ -242,7 +242,7 @@ async fn model_calls(
 /// Calls that failed without a usage report are left out, as they are for token budgets.
 pub(crate) async fn budget_cost(
     db: &mut sqlx::SqliteConnection,
-    root_run_id: &str,
+    root_run_id: &crate::RunId,
 ) -> Result<(f64, i64)> {
     let row = sqlx::query(
         "SELECT TOTAL(json_extract(e.data,'$.payload.usage.cost.total')),

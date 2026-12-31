@@ -71,7 +71,7 @@ impl WorkingMemoryPolicy {
 #[serde(deny_unknown_fields)]
 pub struct MemoryScope {
     pub resource_id: String,
-    pub thread_id: Option<String>,
+    pub thread_id: Option<crate::ThreadId>,
 }
 
 impl MemoryScope {
@@ -245,9 +245,9 @@ pub(crate) async fn snapshot_in_tx(
         (
             WorkingMemoryTarget::Resource,
             "resource",
-            &thread.resource_id,
+            thread.resource_id.as_str(),
         ),
-        (WorkingMemoryTarget::Thread, "thread", &thread.id),
+        (WorkingMemoryTarget::Thread, "thread", thread.id.as_str()),
     ] {
         let Some(policy) = registry.bound_working_memory_policy(target)? else {
             continue;
@@ -278,7 +278,7 @@ pub(crate) async fn snapshot_in_tx(
 /// Uses the policy frozen for this run; binding changes after a host restart must not alter write rules for existing runs.
 pub(crate) async fn update_for_run_in_tx(
     db: &mut sqlx::SqliteConnection,
-    run_id: &str,
+    run_id: &crate::RunId,
     thread: Option<&crate::Thread>,
     scope: &MemoryScope,
     expected_revision: u64,
@@ -292,8 +292,8 @@ pub(crate) async fn update_for_run_in_tx(
     if let Some(raw) = raw {
         let snapshot: Vec<serde_json::Value> = crate::runtime::decode(&raw)?;
         let (kind, id) = match &scope.thread_id {
-            Some(id) => ("thread", id),
-            None => ("resource", &scope.resource_id),
+            Some(id) => ("thread", id.as_str()),
+            None => ("resource", scope.resource_id.as_str()),
         };
         for entry in snapshot {
             if entry["scope_kind"] == kind && entry["scope_id"] == *id {
@@ -547,7 +547,7 @@ impl Runtime {
         let selected = if let Some(id) = &scope.thread_id {
             let thread = threads
                 .iter()
-                .find(|thread| &thread.id == id)
+                .find(|thread| thread.id == *id)
                 .ok_or_else(|| Error::NotFound("thread does not exist".into()))?;
             if thread.resource_id != scope.resource_id {
                 return Err(Error::NotFound("thread does not exist".into()));
@@ -762,7 +762,7 @@ mod tests {
         assert!(
             update_for_run_in_tx(
                 tx.db(),
-                "schema-run",
+                &"schema-run".into(),
                 Some(&thread),
                 &scope,
                 0,
@@ -784,7 +784,7 @@ mod tests {
             .unwrap();
         let memory = update_for_run_in_tx(
             tx.db(),
-            "schema-run",
+            &"schema-run".into(),
             Some(&thread),
             &scope,
             0,
@@ -825,8 +825,8 @@ mod tests {
     fn message(text: &str) -> Message {
         Message {
             id: String::new(),
-            thread_id: String::new(),
-            run_id: String::new(),
+            thread_id: "".into(),
+            run_id: "".into(),
             role: "user".into(),
             content: json!(text),
             created_at: String::new(),

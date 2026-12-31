@@ -145,7 +145,7 @@ async fn v20_upgrade_preserves_approval_journals_and_restorable_private_backup()
         let runtime = Runtime::open(&path, Registry::new()).await.unwrap();
         assert_eq!(
             runtime
-                .list_code_mode_calls("run", None)
+                .list_code_mode_calls(&"run".into(), None)
                 .await
                 .unwrap()
                 .len(),

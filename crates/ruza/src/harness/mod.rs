@@ -39,7 +39,7 @@ pub enum EnqueueState {
 pub struct TaskRecord {
     pub id: String,
     pub spec: TaskSpec,
-    pub run_id: Option<String>,
+    pub run_id: Option<crate::RunId>,
     pub enqueue_state: Option<EnqueueState>,
     pub error: Option<String>,
     pub created_at: String,
@@ -231,7 +231,7 @@ async fn due_excluding(
 pub(crate) async fn bind_in_tx(
     db: &mut SqliteConnection,
     task_id: &str,
-    run_id: &str,
+    run_id: &crate::RunId,
 ) -> Result<TaskRecord> {
     let task = get(&mut *db, task_id)
         .await?
@@ -306,13 +306,13 @@ async fn due_timers(
         .fetch_all(db).await?)
 }
 
-struct InFlightGuard {
-    set: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    id: String,
+struct InFlightGuard<T: Eq + std::hash::Hash> {
+    set: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<T>>>,
+    id: T,
     sched: std::sync::Arc<tokio::sync::Notify>,
 }
 
-impl Drop for InFlightGuard {
+impl<T: Eq + std::hash::Hash> Drop for InFlightGuard<T> {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.set.lock() {
             guard.remove(&self.id);
@@ -325,7 +325,7 @@ impl Drop for InFlightGuard {
 async fn next_deadline(
     db: &mut SqliteConnection,
     in_flight_tasks: &std::sync::Mutex<std::collections::HashSet<String>>,
-    in_flight_inbox: &std::sync::Mutex<std::collections::HashSet<String>>,
+    in_flight_inbox: &std::sync::Mutex<std::collections::HashSet<crate::ThreadId>>,
     check_timers: bool,
     check_schedules: bool,
     check_tasks: bool,
@@ -844,7 +844,7 @@ mod tests {
             .execute(&mut *tx)
             .await
             .unwrap();
-        let bound = bind_in_tx(&mut tx, &task.id, "run").await.unwrap();
+        let bound = bind_in_tx(&mut tx, &task.id, &"run".into()).await.unwrap();
         assert_eq!(bound.run_id.as_deref(), Some("run"));
         assert_eq!(bound.enqueue_state, None);
         assert!(matches!(

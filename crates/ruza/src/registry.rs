@@ -50,11 +50,11 @@ pub(crate) fn validate_agent_delegates<'a>(
 /// Read-only run context and cooperative cancellation signal for a tool call.
 #[derive(Clone)]
 pub struct ToolContext {
-    pub(crate) tool_call_id: String,
+    pub(crate) tool_call_id: crate::CallId,
     pub(crate) agent_id: Option<String>,
     pub(crate) workflow_id: Option<String>,
-    pub(crate) run_id: String,
-    pub(crate) thread_id: String,
+    pub(crate) run_id: crate::RunId,
+    pub(crate) thread_id: crate::ThreadId,
     pub(crate) resource_id: String,
     pub(crate) request_context: Value,
     pub(crate) cancelled: tokio_util::sync::CancellationToken,
@@ -70,7 +70,7 @@ impl std::fmt::Debug for ToolContext {
     }
 }
 impl ToolContext {
-    pub fn tool_call_id(&self) -> &str {
+    pub fn tool_call_id(&self) -> &crate::CallId {
         &self.tool_call_id
     }
     /// Exact Agent that owns the tool execution; not an access-control input.
@@ -81,10 +81,10 @@ impl ToolContext {
     pub fn workflow_id(&self) -> Option<&str> {
         self.workflow_id.as_deref()
     }
-    pub fn run_id(&self) -> &str {
+    pub fn run_id(&self) -> &crate::RunId {
         &self.run_id
     }
-    pub fn thread_id(&self) -> &str {
+    pub fn thread_id(&self) -> &crate::ThreadId {
         &self.thread_id
     }
     pub fn resource_id(&self) -> &str {
@@ -2450,8 +2450,8 @@ mod registration_tests {
             tool_call_id: "call".into(),
             agent_id: None,
             workflow_id: None,
-            run_id: String::new(),
-            thread_id: String::new(),
+            run_id: "".into(),
+            thread_id: "".into(),
             resource_id: String::new(),
             request_context: serde_json::json!({}),
             cancelled: tokio_util::sync::CancellationToken::new(),

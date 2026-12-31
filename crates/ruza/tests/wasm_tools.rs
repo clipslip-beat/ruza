@@ -458,7 +458,7 @@ fn manifest(id: &str, read_only: bool) -> WasmToolManifest {
     }
 }
 
-async fn settle(runtime: &Runtime, id: &str) -> ruza::Run {
+async fn settle(runtime: &Runtime, id: &ruza::RunId) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

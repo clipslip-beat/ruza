@@ -12,7 +12,7 @@ struct Query {
     name: String,
 }
 
-async fn until(runtime: &Runtime, id: &str, wanted: RunStatus) {
+async fn until(runtime: &Runtime, id: &ruza::RunId, wanted: RunStatus) {
     for _ in 0..5000 {
         let run = runtime.get_run(id).await.unwrap();
         if run.status == wanted {

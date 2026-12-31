@@ -154,7 +154,7 @@ fn summary_text(message: &Message) -> String {
 /// Reads the newest summary of `thread_id`, if any.
 pub(crate) async fn latest_summary_in_tx(
     db: &mut SqliteConnection,
-    thread_id: &str,
+    thread_id: &crate::ThreadId,
 ) -> Result<Option<LatestSummary>> {
     let row = sqlx::query(
         "SELECT data FROM messages WHERE thread_id=? AND json_extract(data,'$.role')=? ORDER BY rowid DESC LIMIT 1",
@@ -196,9 +196,9 @@ pub(crate) fn summary_messages(summary: &Message) -> [rig_core::completion::Mess
 struct Job {
     kind: String,
     config: ConversationCompactionConfig,
-    thread_id: String,
+    thread_id: crate::ThreadId,
     /// Run whose completion triggered the job; summaries record it as their source.
-    source_run_id: String,
+    source_run_id: crate::RunId,
     previous_summary_id: Option<String>,
     through: String,
     summarized_messages: usize,
@@ -209,8 +209,8 @@ struct Job {
 /// Plans one job for `thread_id`, or `None` when there is nothing (or not enough) to summarize.
 async fn plan_in_tx(
     db: &mut SqliteConnection,
-    thread_id: &str,
-    source_run_id: &str,
+    thread_id: &crate::ThreadId,
+    source_run_id: &crate::RunId,
     config: &ConversationCompactionConfig,
     force: bool,
 ) -> Result<Option<Job>> {
@@ -295,7 +295,7 @@ async fn insert_job(db: &mut SqliteConnection, key: &str, job: &Job) -> Result<b
     let now = crate::runtime::now();
     insert_job_thread(
         db,
-        &format!("{JOB_THREAD_PREFIX}{key}"),
+        &format!("{JOB_THREAD_PREFIX}{key}").into(),
         "Conversation compaction",
     )
     .await?;
@@ -311,7 +311,7 @@ async fn insert_job(db: &mut SqliteConnection, key: &str, job: &Job) -> Result<b
     Ok(inserted.rows_affected() == 1)
 }
 
-async fn has_queued_job(db: &mut SqliteConnection, thread_id: &str) -> Result<bool> {
+async fn has_queued_job(db: &mut SqliteConnection, thread_id: &crate::ThreadId) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM thread_jobs WHERE thread_id=? AND kind=? AND status='queued')",
     )
@@ -402,7 +402,7 @@ pub(crate) fn start_worker(runtime: &Runtime) -> Result<()> {
 pub(crate) async fn run_job_agent(
     runtime: &Runtime,
     key: &str,
-    thread_id: String,
+    thread_id: crate::ThreadId,
     agent_id: &str,
     version: String,
     input: String,
@@ -432,7 +432,7 @@ pub(crate) async fn run_job_agent(
 /// Creates the hidden thread an internal job agent runs on.
 pub(crate) async fn insert_job_thread(
     db: &mut SqliteConnection,
-    thread_id: &str,
+    thread_id: &crate::ThreadId,
     title: &str,
 ) -> Result<()> {
     let now = crate::runtime::now();
@@ -440,7 +440,7 @@ pub(crate) async fn insert_job_thread(
         id: thread_id.to_owned(),
         title: title.to_owned(),
         archived: false,
-        resource_id: thread_id.to_owned(),
+        resource_id: thread_id.to_string(),
         created_at: now.clone(),
         updated_at: now,
     };
@@ -457,7 +457,7 @@ async fn drive(runtime: &Runtime, key: &str, data: &str) -> Result<Option<Compac
     let Some(run) = run_job_agent(
         runtime,
         key,
-        format!("{JOB_THREAD_PREFIX}{key}"),
+        format!("{JOB_THREAD_PREFIX}{key}").into(),
         AGENT_ID,
         job.config.version(),
         job.input.clone(),
@@ -537,7 +537,10 @@ async fn drive(runtime: &Runtime, key: &str, data: &str) -> Result<Option<Compac
 impl Runtime {
     /// Summarizes the older part of a thread now, regardless of the token threshold, and waits for
     /// the summary. Returns `None` when the thread has nothing beyond its most recent messages.
-    pub async fn compact_thread(&self, thread_id: &str) -> Result<Option<CompactionOutcome>> {
+    pub async fn compact_thread(
+        &self,
+        thread_id: &crate::ThreadId,
+    ) -> Result<Option<CompactionOutcome>> {
         let config = self
             .inner
             .registry
@@ -558,7 +561,7 @@ impl Runtime {
             if !exists {
                 return Err(Error::NotFound("thread does not exist".into()));
             }
-            let Some(job) = plan_in_tx(tx.db(), thread_id, "", &config, true).await? else {
+            let Some(job) = plan_in_tx(tx.db(), thread_id, &"".into(), &config, true).await? else {
                 return Ok(None);
             };
             insert_job(tx.db(), &key, &job).await?;

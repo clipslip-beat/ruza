@@ -81,7 +81,7 @@ fn local_registry(effects: Arc<AtomicUsize>, binding: Option<&DelegateBinding>) 
     registry
 }
 
-async fn until_status(runtime: &Runtime, id: &str, expected: RunStatus) -> ruza::Run {
+async fn until_status(runtime: &Runtime, id: &ruza::RunId, expected: RunStatus) -> ruza::Run {
     let result = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -103,7 +103,7 @@ async fn until_status(runtime: &Runtime, id: &str, expected: RunStatus) -> ruza:
 
 async fn until_receipt(
     runtime: &Runtime,
-    parent: &str,
+    parent: &ruza::RunId,
     id: &str,
     transport: Option<&RemoteStub>,
 ) -> AcceptanceReceipt {
@@ -136,7 +136,11 @@ async fn until_receipt(
     }
 }
 
-async fn until_children(runtime: &Runtime, parent: &str, count: usize) -> Vec<ChildInvocation> {
+async fn until_children(
+    runtime: &Runtime,
+    parent: &ruza::RunId,
+    count: usize,
+) -> Vec<ChildInvocation> {
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             let children = runtime.child_invocations(parent).await.unwrap();
@@ -300,8 +304,8 @@ impl RemoteStub {
         ChildSnapshot {
             receipt: Some(AcceptanceReceipt {
                 key: request.key.clone(),
-                child_run_id: format!("remote-{}", request.key.invocation_id),
-                child_thread_id: format!("thread-{}", request.key.invocation_id),
+                child_run_id: format!("remote-{}", request.key.invocation_id).into(),
+                child_thread_id: format!("thread-{}", request.key.invocation_id).into(),
                 definition_hash: request.binding.definition_hash.clone(),
                 accepted_seq: 1,
             }),
@@ -790,7 +794,7 @@ async fn parent_unknown_queries_unaccepted_child_without_resubmit_until_resolved
     assert_eq!(transport.remote.submits.load(Ordering::SeqCst), 0);
 
     *transport.remote.status.lock().unwrap() = RunStatus::Success;
-    let call_id = sibling_call.lock().unwrap().clone().unwrap();
+    let call_id = ruza::CallId::from(sibling_call.lock().unwrap().clone().unwrap());
     runtime
         .resolve(
             &parent.id,

@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-async fn until(runtime: &Runtime, id: &str, status: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -54,7 +54,7 @@ fn loop_registry() -> Registry {
 }
 async fn next_wait(
     runtime: &Runtime,
-    id: &str,
+    id: &ruza::RunId,
     previous: Option<&str>,
 ) -> ruza::suspension::WaitRecord {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -779,7 +779,7 @@ fn suspension_cold_harness() {
         }
         let state: Value =
             serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
-        let run = state["run"].as_str().unwrap();
+        let run = &ruza::RunId::from(state["run"].as_str().unwrap());
         if mode == "receipt" {
             let second: ruza::suspension::WaitRecord =
                 serde_json::from_value(state["second"].clone()).unwrap();
@@ -810,7 +810,7 @@ fn suspension_cold_harness() {
             runtime
                 .decline_tool_call(
                     run,
-                    state["call"].as_str().unwrap(),
+                    &state["call"].as_str().unwrap().into(),
                     Some("COLD_DECLINE_REASON".into()),
                 )
                 .await

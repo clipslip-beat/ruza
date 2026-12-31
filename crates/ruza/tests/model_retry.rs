@@ -101,7 +101,7 @@ async fn respond(State(provider): State<Provider>, Json(body): Json<Value>) -> R
 struct Fixture {
     provider: Provider,
     runtime: Runtime,
-    thread: String,
+    thread: ruza::ThreadId,
     tool_runs: Arc<AtomicUsize>,
     server: tokio::task::JoinHandle<()>,
     _dir: tempfile::TempDir,

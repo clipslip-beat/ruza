@@ -73,7 +73,7 @@ fn request(thread: &str, id: &str, target: &str, value: u64) -> StartRun {
 
 async fn wait_for(
     runtime: &Runtime,
-    run_id: &str,
+    run_id: &ruza::RunId,
     status: RunStatus,
 ) -> ruza::Result<(Run, usize)> {
     let mut watch = runtime.watch_run(run_id);
@@ -206,7 +206,7 @@ async fn batch(
             "completed_tool_calls":samples,"contiguous_events_verified":events,
             "own_run_watch_updates":completed.iter().map(|(_,_,updates)| updates).sum::<usize>()
         }),
-        completed.last().unwrap().0.id.clone(),
+        completed.last().unwrap().0.id.to_string(),
     ))
 }
 
@@ -261,7 +261,7 @@ async fn serial_admission(runtime: &Runtime, counts: &Counts) -> ruza::Result<Va
     )
 }
 
-async fn cold_child(db: &Path, probe: &str, io_ms: u64) -> ruza::Result<()> {
+async fn cold_child(db: &Path, probe: &ruza::RunId, io_ms: u64) -> ruza::Result<()> {
     let counts = Arc::new(Counts::default());
     let registry = registry(io_ms, counts.clone())?;
     let began = Instant::now();
@@ -345,7 +345,7 @@ async fn main() -> ruza::Result<()> {
     if args.first().map(String::as_str) == Some("--cold-child") && args.len() == 4 {
         return cold_child(
             Path::new(&args[1]),
-            &args[2],
+            &args[2].as_str().into(),
             args[3]
                 .parse()
                 .map_err(|_| Error::Invalid("invalid io-ms".into()))?,

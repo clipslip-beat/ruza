@@ -143,7 +143,7 @@ fn registry(decisions: Arc<AtomicUsize>, wrong_branch: Arc<AtomicUsize>) -> Regi
     registry
 }
 
-async fn until(runtime: &Runtime, id: &str, expected: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, expected: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -1214,24 +1214,26 @@ async fn parallel_unknown_pauses_new_work_but_drains_sibling() {
         ))
         .await
         .unwrap();
-    let call_id = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let current = runtime.get_run(&run.id).await.unwrap();
-            let events = runtime.events(&run.id, 0, 100).await.unwrap();
-            if current.status == RunStatus::OutcomeUnknown
-                && finished.load(Ordering::SeqCst) == 1
-                && let Some(event) = events
-                    .events
-                    .iter()
-                    .find(|event| event.event_type == "ruza-tool-outcome-unknown")
-            {
-                break event.payload["tool_call_id"].as_str().unwrap().to_string();
+    let call_id = ruza::CallId::from(
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = runtime.get_run(&run.id).await.unwrap();
+                let events = runtime.events(&run.id, 0, 100).await.unwrap();
+                if current.status == RunStatus::OutcomeUnknown
+                    && finished.load(Ordering::SeqCst) == 1
+                    && let Some(event) = events
+                        .events
+                        .iter()
+                        .find(|event| event.event_type == "ruza-tool-outcome-unknown")
+                {
+                    break event.payload["tool_call_id"].as_str().unwrap().to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap(),
+    );
     assert_eq!(later.load(Ordering::SeqCst), 0);
     runtime
         .resolve(
@@ -1316,23 +1318,25 @@ async fn parallel_stop_survives_unknown_resolution() {
         ))
         .await
         .unwrap();
-    let call_id = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let current = runtime.get_run(&run.id).await.unwrap();
-            let events = runtime.events(&run.id, 0, 100).await.unwrap();
-            if current.status == RunStatus::OutcomeUnknown
-                && let Some(event) = events
-                    .events
-                    .iter()
-                    .find(|event| event.event_type == "ruza-tool-outcome-unknown")
-            {
-                break event.payload["tool_call_id"].as_str().unwrap().to_string();
+    let call_id = ruza::CallId::from(
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = runtime.get_run(&run.id).await.unwrap();
+                let events = runtime.events(&run.id, 0, 100).await.unwrap();
+                if current.status == RunStatus::OutcomeUnknown
+                    && let Some(event) = events
+                        .events
+                        .iter()
+                        .find(|event| event.event_type == "ruza-tool-outcome-unknown")
+                {
+                    break event.payload["tool_call_id"].as_str().unwrap().to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap(),
+    );
     runtime
         .resolve(
             &run.id,
@@ -1661,23 +1665,25 @@ async fn approval_during_unknown_waits_for_resolution_before_dispatch() {
     .await
     .unwrap();
     trigger.notify_one();
-    let call_id = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let current = runtime.get_run(&run.id).await.unwrap();
-            let events = runtime.events(&run.id, 0, 100).await.unwrap();
-            if current.status == RunStatus::OutcomeUnknown
-                && let Some(event) = events
-                    .events
-                    .iter()
-                    .find(|event| event.event_type == "ruza-tool-outcome-unknown")
-            {
-                break event.payload["tool_call_id"].as_str().unwrap().to_string();
+    let call_id = ruza::CallId::from(
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = runtime.get_run(&run.id).await.unwrap();
+                let events = runtime.events(&run.id, 0, 100).await.unwrap();
+                if current.status == RunStatus::OutcomeUnknown
+                    && let Some(event) = events
+                        .events
+                        .iter()
+                        .find(|event| event.event_type == "ruza-tool-outcome-unknown")
+                {
+                    break event.payload["tool_call_id"].as_str().unwrap().to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap(),
+    );
     runtime
         .approve_tool_call(&run.id, &approval_id)
         .await
@@ -1814,24 +1820,26 @@ async fn parallel_panicked_tool_is_unknown_and_sibling_is_drained() {
         ))
         .await
         .unwrap();
-    let call_id = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let current = runtime.get_run(&run.id).await.unwrap();
-            let events = runtime.events(&run.id, 0, 100).await.unwrap();
-            if current.status == RunStatus::OutcomeUnknown
-                && finished.load(Ordering::SeqCst) == 1
-                && let Some(event) = events
-                    .events
-                    .iter()
-                    .find(|event| event.event_type == "ruza-tool-outcome-unknown")
-            {
-                break event.payload["tool_call_id"].as_str().unwrap().to_string();
+    let call_id = ruza::CallId::from(
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = runtime.get_run(&run.id).await.unwrap();
+                let events = runtime.events(&run.id, 0, 100).await.unwrap();
+                if current.status == RunStatus::OutcomeUnknown
+                    && finished.load(Ordering::SeqCst) == 1
+                    && let Some(event) = events
+                        .events
+                        .iter()
+                        .find(|event| event.event_type == "ruza-tool-outcome-unknown")
+                {
+                    break event.payload["tool_call_id"].as_str().unwrap().to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap(),
+    );
     runtime
         .resolve(
             &run.id,
@@ -2233,23 +2241,25 @@ async fn foreach_unknown_pauses_remaining_items_until_reconciled() {
         ))
         .await
         .unwrap();
-    let call_id = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let current = runtime.get_run(&run.id).await.unwrap();
-            let events = runtime.events(&run.id, 0, 100).await.unwrap();
-            if current.status == RunStatus::OutcomeUnknown
-                && let Some(event) = events
-                    .events
-                    .iter()
-                    .find(|event| event.event_type == "ruza-tool-outcome-unknown")
-            {
-                break event.payload["tool_call_id"].as_str().unwrap().to_string();
+    let call_id = ruza::CallId::from(
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = runtime.get_run(&run.id).await.unwrap();
+                let events = runtime.events(&run.id, 0, 100).await.unwrap();
+                if current.status == RunStatus::OutcomeUnknown
+                    && let Some(event) = events
+                        .events
+                        .iter()
+                        .find(|event| event.event_type == "ruza-tool-outcome-unknown")
+                {
+                    break event.payload["tool_call_id"].as_str().unwrap().to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap(),
+    );
     assert_eq!(later.load(Ordering::SeqCst), 0);
     runtime
         .resolve(

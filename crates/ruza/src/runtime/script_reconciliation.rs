@@ -24,8 +24,8 @@ impl Runtime {
         &self,
         tx: &mut Transaction<'_, Sqlite>,
         run: &Run,
-        call_id: &str,
-    ) -> Result<String> {
+        call_id: &crate::CallId,
+    ) -> Result<crate::CallId> {
         let outer = sqlx::query(
             "SELECT c.id, c.status, c.input, c.tool_id, c.version,
                     e.source, e.backend, e.tools, e.processors,
@@ -42,7 +42,7 @@ impl Runtime {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| Error::Conflict("script execution checkpoint is unavailable".into()))?;
-        let outer_id: String = outer.get("id");
+        let outer_id: crate::CallId = outer.get("id");
         self.ensure_script_settled(&outer_id)?;
         let input: Value = decode(outer.get("input"))?;
         let source: &str = outer.get("source");
@@ -95,8 +95,8 @@ impl Runtime {
     pub(super) async fn resolve_code_mode_child(
         &self,
         mut tx: Transaction<'_, Sqlite>,
-        run_id: &str,
-        call_id: &str,
+        run_id: &crate::RunId,
+        call_id: &crate::CallId,
         resolution: Resolution,
     ) -> Result<Run> {
         // Reconciliation may finish while the old driver is unwinding. Its next
@@ -114,7 +114,7 @@ impl Runtime {
         // A stopped run never replays the script, so its definition need not be registered any more.
         let stopped = Self::stop_requested(&mut tx, run_id).await?;
         let outer_id = if stopped {
-            let outer_id: String = sqlx::query_scalar(
+            let outer_id: crate::CallId = sqlx::query_scalar(
                 "SELECT outer_call_id FROM code_mode_calls WHERE id=? AND run_id=?",
             )
             .bind(call_id)

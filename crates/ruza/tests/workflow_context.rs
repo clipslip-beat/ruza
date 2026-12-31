@@ -33,7 +33,7 @@ fn registry(observed: Observed) -> Registry {
     registry
 }
 
-async fn until(runtime: &Runtime, id: &str, status: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -86,9 +86,9 @@ async fn approved_tool_uses_frozen_private_context_after_reopen() {
     assert_eq!(
         captured[0],
         (
-            approval.call_id.clone(),
-            run.id.clone(),
-            thread.id.clone(),
+            approval.call_id.to_string(),
+            run.id.to_string(),
+            thread.id.to_string(),
             thread.resource_id.clone(),
             json!({"private":"context-secret"})
         )

@@ -59,7 +59,7 @@ async fn completion_waits_behind_another_agent_and_earlier_user_message() {
     let parent = runtime.start(request(&thread.id)).await.unwrap();
     let completed_parent = until(&runtime, &parent.id, |r| r.status == RunStatus::Success).await;
     let job = task(&runtime, &parent.id, false).await;
-    let child_id = job.task.run_id.as_deref().unwrap();
+    let child_id = job.task.run_id.as_ref().unwrap();
     let child = until(&runtime, child_id, |r| !r.pending_approvals.is_empty()).await;
 
     let foreground = runtime
@@ -134,7 +134,7 @@ async fn completion_waits_behind_another_agent_and_earlier_user_message() {
     assert_eq!(inbox.len(), 2);
     assert_eq!(inbox[1].run_id.as_deref(), Some(continuation_id.as_str()));
     let first = runtime
-        .get_run(inbox[0].run_id.as_deref().unwrap())
+        .get_run(inbox[0].run_id.as_ref().unwrap())
         .await
         .unwrap();
     assert_eq!(first.output, Some(json!("Answered earlier message")));

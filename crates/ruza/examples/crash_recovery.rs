@@ -138,7 +138,7 @@ fn charges(dir: &Path) -> usize {
     std::fs::read_to_string(ledger(dir)).map_or(0, |text| text.lines().count())
 }
 
-async fn until(runtime: &Runtime, run: &str, status: RunStatus) -> Result<Run> {
+async fn until(runtime: &Runtime, run: &ruza::RunId, status: RunStatus) -> Result<Run> {
     let reached = async {
         loop {
             let run = runtime.get_run(run).await?;

@@ -130,7 +130,7 @@ fn request_texts(body: &Value) -> Vec<String> {
         .collect()
 }
 
-async fn settle(runtime: &Runtime, id: &str) -> ruza::Run {
+async fn settle(runtime: &Runtime, id: &ruza::RunId) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -179,7 +179,11 @@ async fn say(runtime: &Runtime, thread: &str, turn: usize) {
     assert_eq!(settle(runtime, &run.id).await.status, RunStatus::Success);
 }
 
-async fn wait_for_summary(runtime: &Runtime, thread: &str, count: usize) -> Vec<ruza::Message> {
+async fn wait_for_summary(
+    runtime: &Runtime,
+    thread: &ruza::ThreadId,
+    count: usize,
+) -> Vec<ruza::Message> {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let summaries: Vec<ruza::Message> = runtime
@@ -309,7 +313,12 @@ async fn manual_compaction_survives_restart_and_skips_short_threads() {
     assert!(texts.contains("SUMMARY-1"));
     assert!(!texts.contains("turn1-word0"));
     assert!(texts.contains("turn2-word0") && texts.contains("turn3-word0"));
-    assert!(runtime.compact_thread("missing-thread").await.is_err());
+    assert!(
+        runtime
+            .compact_thread(&"missing-thread".into())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

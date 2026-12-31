@@ -104,6 +104,7 @@ pub mod eval;
 mod events;
 mod generation;
 pub mod harness;
+mod ids;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod memory;
@@ -139,6 +140,7 @@ pub use context::{ContextBudget, count_tokens};
 pub use delegation::MAX_CONCURRENT_LOCAL_CHILDREN;
 pub use error_codes::{CustomErrorCode, ErrorCode};
 pub use events::EventKind;
+pub use ids::{CallId, RunId, ThreadId};
 pub use memory::{MemoryUpdateInput, MemoryUpdateOutput, WorkingMemoryTarget};
 pub use notify::RunWatch;
 pub use options::{BudgetSpec, ModelSettings, ModelTimeoutSettings, StructuredOutput};
@@ -304,7 +306,7 @@ fn default_request_context() -> Value {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct StartRun {
     pub request_id: String,
-    pub thread_id: String,
+    pub thread_id: ThreadId,
     pub target: Target,
     pub input: Value,
     #[serde(default)]
@@ -317,7 +319,7 @@ pub struct StartRun {
 impl StartRun {
     pub fn new(
         request_id: impl Into<String>,
-        thread_id: impl Into<String>,
+        thread_id: impl Into<ThreadId>,
         target: Target,
         input: Value,
     ) -> Self {
@@ -384,7 +386,7 @@ pub enum FinishReason {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct UnknownToolCall {
-    pub call_id: String,
+    pub call_id: CallId,
     pub tool_id: String,
     pub definition_version: String,
     pub input: Value,
@@ -398,8 +400,8 @@ fn default_unknown_call_kind() -> String {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Run {
-    pub id: String,
-    pub thread_id: String,
+    pub id: RunId,
+    pub thread_id: ThreadId,
     pub target: Target,
     pub status: RunStatus,
     pub last_seq: u64,
@@ -428,7 +430,7 @@ impl Run {
 pub struct Event {
     /// Globally unique event ID: `evt_<run_id>_<seq>`.
     pub id: String,
-    pub run_id: String,
+    pub run_id: RunId,
     /// Monotonically increasing per-run cursor; resume reading after `seq` following a disconnect.
     pub seq: u64,
     pub created_at: String,
@@ -455,15 +457,15 @@ pub struct EventPage {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Message {
     pub id: String,
-    pub thread_id: String,
-    pub run_id: String,
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
     pub role: String,
     pub content: Value,
     pub created_at: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Thread {
-    pub id: String,
+    pub id: ThreadId,
     pub title: String,
     /// Archiving changes catalog visibility only; it does not stop runs or delete recovery ledgers.
     #[serde(default)]
@@ -475,8 +477,8 @@ pub struct Thread {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Approval {
     pub id: String,
-    pub run_id: String,
-    pub call_id: String,
+    pub run_id: RunId,
+    pub call_id: CallId,
     pub tool_id: String,
     pub input: Value,
     pub definition_version: String,
@@ -537,7 +539,7 @@ pub struct DefinitionRef {
 /// Unique identity of a workflow node across runs and nested loops.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct NodeKey {
-    pub run_id: String,
+    pub run_id: RunId,
     pub node_path: Vec<String>,
     pub iteration_path: Vec<u32>,
 }

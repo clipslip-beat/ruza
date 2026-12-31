@@ -105,7 +105,7 @@ async fn start(runtime: &Runtime) -> ruza::Run {
         .unwrap()
 }
 
-async fn children(runtime: &Runtime, run: &str, count: usize) -> Vec<ChildInvocation> {
+async fn children(runtime: &Runtime, run: &ruza::RunId, count: usize) -> Vec<ChildInvocation> {
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             let children = runtime.child_invocations(run).await.unwrap();
@@ -149,7 +149,7 @@ async fn complete(runtime: &Runtime, child: &ChildInvocation) {
         .unwrap();
 }
 
-async fn success(runtime: &Runtime, run: &str) {
+async fn success(runtime: &Runtime, run: &ruza::RunId) {
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             let run = runtime.get_run(run).await.unwrap();

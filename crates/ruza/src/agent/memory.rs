@@ -6,7 +6,7 @@ use sqlx::Row;
 /// Returns the view to be written; the caller persists it only after the same-transaction CAS succeeds.
 pub(super) async fn prepare_memory_view(
     db: &mut sqlx::SqliteConnection,
-    run_id: &str,
+    run_id: &crate::RunId,
     scope: &MemoryScope,
     revision: u64,
     content: &str,
@@ -24,8 +24,8 @@ pub(super) async fn prepare_memory_view(
         .transpose()?
         .unwrap_or_default();
     let (kind, id) = match &scope.thread_id {
-        Some(id) => ("thread", id),
-        None => ("resource", &scope.resource_id),
+        Some(id) => ("thread", id.as_str()),
+        None => ("resource", scope.resource_id.as_str()),
     };
     if let Some(entry) = entries
         .iter_mut()

@@ -51,7 +51,7 @@ async fn conflict(path: &Path, registry: Registry) -> String {
     }
 }
 
-async fn settled(runtime: &Runtime, id: &str) -> Run {
+async fn settled(runtime: &Runtime, id: &ruza::RunId) -> Run {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

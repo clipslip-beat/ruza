@@ -99,7 +99,7 @@ impl EventKind {
 }
 
 /// Event IDs are deterministically derived from the persisted run and sequence number; replays do not generate new identities.
-pub(crate) fn event_id(run_id: &str, seq: u64) -> String {
+pub(crate) fn event_id(run_id: &crate::RunId, seq: u64) -> String {
     format!("evt_{run_id}_{seq}")
 }
 

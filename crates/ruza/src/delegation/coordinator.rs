@@ -18,7 +18,10 @@ impl Runtime {
         Ok(())
     }
 
-    pub async fn child_invocations(&self, parent_run_id: &str) -> Result<Vec<ChildInvocation>> {
+    pub async fn child_invocations(
+        &self,
+        parent_run_id: &crate::RunId,
+    ) -> Result<Vec<ChildInvocation>> {
         let rows =
             sqlx::query("SELECT data,parent_run_id,parent_node_id,origin_kind,parent_call_id,applied,id FROM child_invocations WHERE parent_run_id=? ORDER BY rowid")
                 .bind(parent_run_id)
@@ -34,7 +37,7 @@ impl Runtime {
     /// Cursor is scoped to the current parent run; filter pending items before applying the return limit.
     pub async fn list_child_invocations(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
         limit: u32,
         after_cursor: Option<&str>,
         pending_only: bool,
@@ -118,7 +121,7 @@ impl Runtime {
         &self,
         id: &str,
         command_id: String,
-        call_id: String,
+        call_id: crate::CallId,
         resolution: crate::Resolution,
     ) -> Result<ChildInvocation> {
         let child = self.child_control_admission(id, &command_id, true).await?;
@@ -268,9 +271,9 @@ impl Runtime {
     pub(crate) async fn prepare_agent_child_in_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        run_id: &str,
+        run_id: &crate::RunId,
         node_id: &str,
-        call_id: &str,
+        call_id: &crate::CallId,
         binding: &DelegateBinding,
         input: &str,
     ) -> Result<ChildInvocation> {
@@ -350,9 +353,9 @@ impl Runtime {
     async fn validate_agent_child_in_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        run_id: &str,
+        run_id: &crate::RunId,
         node_id: &str,
-        call_id: &str,
+        call_id: &crate::CallId,
         binding: &DelegateBinding,
         input: &str,
     ) -> Result<String> {
@@ -378,7 +381,7 @@ impl Runtime {
             || arguments != json!({"input":input})
             || turn != saved_turn
             || rig_id.is_empty()
-            || call_id != format!("{node_id}:{turn}:{index}")
+            || *call_id != format!("{node_id}:{turn}:{index}")
             || row.get::<String, _>(13) != binding.address.agent().version
         {
             return Err(Error::Conflict(
@@ -438,14 +441,14 @@ impl Runtime {
     pub(crate) async fn request_child_cancel_in_tx(
         &self,
         tx: &mut WriteTxn<'_>,
-        run_id: &str,
+        run_id: &crate::RunId,
     ) -> Result<()> {
         mark_cancel(tx.db(), run_id).await
     }
 
     pub(crate) async fn has_unsettled_children_in_tx(
         tx: &mut WriteTxn<'_>,
-        run_id: &str,
+        run_id: &crate::RunId,
     ) -> Result<bool> {
         unsettled(tx.db(), run_id).await
     }
@@ -709,7 +712,7 @@ impl Runtime {
         {
             let progress_call_id = match &child.origin {
                 ChildOrigin::AgentTool { call_id } => call_id.clone(),
-                ChildOrigin::WorkflowNode => child.parent_node_id.clone(),
+                ChildOrigin::WorkflowNode => child.parent_node_id.as_str().into(),
             };
             let alias = child.request.binding.alias.clone();
             let mut cursor = child.cursor;
@@ -1122,7 +1125,10 @@ pub(crate) async fn test_child_result_barrier(phase: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn mark_cancel(db: &mut sqlx::SqliteConnection, run_id: &str) -> Result<()> {
+pub(crate) async fn mark_cancel(
+    db: &mut sqlx::SqliteConnection,
+    run_id: &crate::RunId,
+) -> Result<()> {
     let rows =
         sqlx::query("SELECT data FROM child_invocations WHERE parent_run_id=? AND applied=0")
             .bind(run_id)
@@ -1136,7 +1142,10 @@ pub(crate) async fn mark_cancel(db: &mut sqlx::SqliteConnection, run_id: &str) -
     Ok(())
 }
 
-pub(crate) async fn unsettled(db: &mut sqlx::SqliteConnection, run_id: &str) -> Result<bool> {
+pub(crate) async fn unsettled(
+    db: &mut sqlx::SqliteConnection,
+    run_id: &crate::RunId,
+) -> Result<bool> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM child_invocations WHERE parent_run_id=? AND applied=0",
     )
@@ -1154,7 +1163,7 @@ enum ReconcileNext {
     Settled,
     Immediate,
     WatchLocal {
-        child_run_id: String,
+        child_run_id: crate::RunId,
         observed_cursor: u64,
         cancel_requested: bool,
     },

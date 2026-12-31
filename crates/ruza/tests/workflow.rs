@@ -45,7 +45,7 @@ fn registry(count: Arc<AtomicUsize>) -> Registry {
         .unwrap();
     registry
 }
-async fn until(runtime: &Runtime, id: &str, status: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) -> ruza::Run {
     for _ in 0..1000 {
         let run = runtime.get_run(id).await.unwrap();
         if run.status == status {
@@ -197,14 +197,16 @@ async fn late_tool_result_cannot_overwrite_resolution() {
         RunStatus::OutcomeUnknown
     );
     let events = runtime.events(&run.id, 0, 100).await.unwrap();
-    let call_id = events
-        .events
-        .iter()
-        .find(|e| e.event_type == "ruza-tool-outcome-unknown")
-        .unwrap()
-        .payload["tool_call_id"]
-        .as_str()
-        .unwrap();
+    let call_id = &ruza::CallId::from(
+        events
+            .events
+            .iter()
+            .find(|e| e.event_type == "ruza-tool-outcome-unknown")
+            .unwrap()
+            .payload["tool_call_id"]
+            .as_str()
+            .unwrap(),
+    );
     runtime
         .resolve(
             &run.id,

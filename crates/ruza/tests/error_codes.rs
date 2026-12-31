@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-async fn until(runtime: &Runtime, id: &str, expected: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, expected: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -155,14 +155,16 @@ async fn manual_failed_resolution_propagates_custom_code_to_run_node_attempt_and
             .unwrap();
         until(&runtime, &run.id, RunStatus::OutcomeUnknown).await;
         let events = runtime.events(&run.id, 0, 200).await.unwrap();
-        let call = events
-            .events
-            .iter()
-            .find(|e| e.kind() == Some(EventKind::RuzaToolOutcomeUnknown))
-            .unwrap()
-            .payload["tool_call_id"]
-            .as_str()
-            .unwrap();
+        let call = &ruza::CallId::from(
+            events
+                .events
+                .iter()
+                .find(|e| e.kind() == Some(EventKind::RuzaToolOutcomeUnknown))
+                .unwrap()
+                .payload["tool_call_id"]
+                .as_str()
+                .unwrap(),
+        );
         let error = ErrorBody {
             code: ErrorCode::custom(code),
             message: "manual confirmation failed".into(),

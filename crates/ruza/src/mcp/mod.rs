@@ -991,7 +991,7 @@ mod tests {
             calls,
         )
     }
-    async fn wait(runtime: &Runtime, id: &str, expected: RunStatus) -> crate::Run {
+    async fn wait(runtime: &Runtime, id: &crate::RunId, expected: RunStatus) -> crate::Run {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let run = runtime.get_run(id).await.unwrap();
@@ -1391,10 +1391,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(timed_out.is_error, Some(true));
-        let run_id = timed_out.structured_content.as_ref().unwrap()["run_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let run_id = crate::RunId::from(
+            timed_out.structured_content.as_ref().unwrap()["run_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
         let cancelled = runtime.get_run(&run_id).await.unwrap();
         assert!(matches!(
             cancelled.status,

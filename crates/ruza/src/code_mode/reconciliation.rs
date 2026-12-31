@@ -21,14 +21,14 @@ impl Runtime {
     pub(crate) async fn code_mode_resolution_replay(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
-        run_id: &str,
-        call_id: &str,
+        run_id: &crate::RunId,
+        call_id: &crate::CallId,
         resolution: &Resolution,
     ) -> Result<Option<bool>> {
         let row = sqlx::query("SELECT c.run_id,r.fingerprint FROM code_mode_calls c LEFT JOIN code_mode_resolutions r ON r.call_id=c.id WHERE c.id=?")
             .bind(call_id).fetch_optional(&mut **tx).await?;
         let Some(row) = row else { return Ok(None) };
-        if row.get::<String, _>("run_id") != run_id {
+        if row.get::<crate::RunId, _>("run_id") != run_id {
             return Err(Error::Conflict("script call belongs to another run".into()));
         }
         if let Some(saved) = row.get::<Option<String>, _>("fingerprint") {
@@ -48,8 +48,8 @@ impl Runtime {
     pub(crate) async fn reconcile_code_mode_call(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
-        run_id: &str,
-        call_id: &str,
+        run_id: &crate::RunId,
+        call_id: &crate::CallId,
         resolution: &Resolution,
         stopped: bool,
     ) -> Result<()> {

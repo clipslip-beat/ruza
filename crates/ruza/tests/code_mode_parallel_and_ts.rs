@@ -28,7 +28,7 @@ struct WriteInput {
     summary: i64,
 }
 
-async fn settled(runtime: &Runtime, id: &str) -> ruza::Run {
+async fn settled(runtime: &Runtime, id: &ruza::RunId) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

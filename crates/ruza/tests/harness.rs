@@ -35,7 +35,7 @@ fn spec(request: &str, due_at: chrono::DateTime<Utc>) -> TaskSpec {
     }
 }
 
-async fn wait_bound(runtime: &Runtime, id: &str) -> String {
+async fn wait_bound(runtime: &Runtime, id: &str) -> ruza::RunId {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(run) = runtime.get_task(id).await.unwrap().run_id {

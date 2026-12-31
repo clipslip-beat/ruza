@@ -26,15 +26,15 @@ struct Receipt {
 struct Harness {
     runtime: Runtime,
     run: Run,
-    child: String,
-    outer: String,
+    child: ruza::CallId,
+    outer: ruza::CallId,
     effects: Arc<AtomicUsize>,
     projections: Arc<AtomicUsize>,
     fixture: fixture::Fixture,
     _dir: tempfile::TempDir,
 }
 
-async fn until(runtime: &Runtime, id: &str, ready: impl Fn(&Run) -> bool) -> Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, ready: impl Fn(&Run) -> bool) -> Run {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

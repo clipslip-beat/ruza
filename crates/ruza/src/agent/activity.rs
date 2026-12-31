@@ -21,8 +21,8 @@ const MAX_TOTAL_CHARS: usize = 12_000;
 /// Builds the activity message for `run_id`, or `None` when the run called no tools.
 pub(crate) async fn tool_activity_message(
     db: &mut sqlx::SqliteConnection,
-    run_id: &str,
-    thread_id: &str,
+    run_id: &crate::RunId,
+    thread_id: &crate::ThreadId,
     created_at: String,
 ) -> Result<Option<Message>> {
     let rows = sqlx::query(

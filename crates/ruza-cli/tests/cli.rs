@@ -970,7 +970,7 @@ async fn resolve_reconciles_unknown_calls_by_thread_or_run_id() {
         .await
         .unwrap();
 
-    let wait_unknown = |id: String| {
+    let wait_unknown = |id: ruza::RunId| {
         let runtime = runtime.clone();
         async move {
             tokio::time::timeout(Duration::from_secs(5), async move {
@@ -1006,7 +1006,7 @@ async fn resolve_reconciles_unknown_calls_by_thread_or_run_id() {
         String::from_utf8_lossy(&out1.stderr)
     );
     let stdout1 = String::from_utf8(out1.stdout).unwrap();
-    assert!(stdout1.contains(&run1.id), "{stdout1}");
+    assert!(stdout1.contains(run1.id.as_str()), "{stdout1}");
     assert!(stdout1.contains("failed"), "{stdout1}");
     assert_eq!(
         runtime.get_run(&run1.id).await.unwrap().status,

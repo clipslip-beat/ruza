@@ -97,7 +97,7 @@ async fn say(runtime: &Runtime, thread: &str, id: &str, text: &str) {
     .unwrap();
 }
 
-async fn title_of(runtime: &Runtime, thread: &str) -> String {
+async fn title_of(runtime: &Runtime, thread: &ruza::ThreadId) -> String {
     runtime.get_thread(thread).await.unwrap().title
 }
 

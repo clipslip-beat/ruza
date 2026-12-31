@@ -90,7 +90,7 @@ pub struct InvocationKey {
 #[serde(deny_unknown_fields)]
 pub struct SubmitRequest {
     pub key: InvocationKey,
-    pub parent_run_id: String,
+    pub parent_run_id: crate::RunId,
     pub parent_node_id: String,
     pub binding: DelegateBinding,
     pub input: String,
@@ -121,8 +121,8 @@ impl SubmitRequest {
 #[serde(deny_unknown_fields)]
 pub struct AcceptanceReceipt {
     pub key: InvocationKey,
-    pub child_run_id: String,
-    pub child_thread_id: String,
+    pub child_run_id: crate::RunId,
+    pub child_thread_id: crate::ThreadId,
     pub definition_hash: String,
     pub accepted_seq: u64,
 }
@@ -150,7 +150,7 @@ pub struct ChildSnapshot {
     pub output: Option<Value>,
     pub error: Option<ErrorBody>,
     pub approvals: Vec<Approval>,
-    pub unknown_call_ids: Vec<String>,
+    pub unknown_call_ids: Vec<crate::CallId>,
     pub next_cursor: u64,
     pub has_more: bool,
 }
@@ -265,7 +265,7 @@ pub enum DelegationRequest {
     ResolveUnknown {
         key: InvocationKey,
         command_id: String,
-        call_id: String,
+        call_id: crate::CallId,
         resolution: Resolution,
     },
 }
@@ -463,7 +463,10 @@ pub enum RemoteStreamChunk {
         status: Option<RunStatus>,
     },
     /// Ephemeral live tool progress emitted by the remote child's running tool.
-    Progress { call_id: String, text: String },
+    Progress {
+        call_id: crate::CallId,
+        text: String,
+    },
     /// Authoritative remote snapshot pushed on state change, approval, or completion.
     Snapshot { snapshot: Box<ChildSnapshot> },
 }
@@ -525,14 +528,14 @@ pub enum ChildOrigin {
     #[default]
     WorkflowNode,
     AgentTool {
-        call_id: String,
+        call_id: crate::CallId,
     },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ChildInvocationSummary {
     pub id: String,
-    pub parent_run_id: String,
+    pub parent_run_id: crate::RunId,
     pub parent_node_id: String,
     pub origin: ChildOrigin,
     pub alias: String,
@@ -596,7 +599,7 @@ pub struct ChildInvocation {
     #[serde(default)]
     pub origin: ChildOrigin,
     pub id: String,
-    pub parent_run_id: String,
+    pub parent_run_id: crate::RunId,
     pub parent_node_id: String,
     pub request: SubmitRequest,
     pub snapshot: Option<ChildSnapshot>,

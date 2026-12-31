@@ -4,13 +4,16 @@ pub(super) const RESULT_INSTRUCTIONS: &str = "\nBackground workflow result messa
 
 pub(super) async fn task_for_run(
     db: &mut sqlx::SqliteConnection,
-    run_id: &str,
+    run_id: &crate::RunId,
 ) -> crate::Result<Option<String>> {
     Ok(sqlx::query_scalar("SELECT b.task_id FROM runs r JOIN thread_inbox i ON i.request_id=r.request_id JOIN background_tasks b ON b.inbox_id=i.id WHERE r.id=? AND i.run_id=r.id AND i.status='dispatched'")
         .bind(run_id).fetch_optional(db).await?)
 }
 
-pub(super) async fn has_results(pool: &sqlx::SqlitePool, run_id: &str) -> crate::Result<bool> {
+pub(super) async fn has_results(
+    pool: &sqlx::SqlitePool,
+    run_id: &crate::RunId,
+) -> crate::Result<bool> {
     let mut db = pool.acquire().await?;
     if task_for_run(&mut db, run_id).await?.is_some() {
         return Ok(true);

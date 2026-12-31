@@ -48,7 +48,7 @@ fn registry(writes: Arc<Mutex<Vec<Value>>>) -> Registry {
     registry
 }
 
-async fn wait_for(runtime: &Runtime, id: &str, expected: impl Fn(&Run) -> bool) -> Run {
+async fn wait_for(runtime: &Runtime, id: &ruza::RunId, expected: impl Fn(&Run) -> bool) -> Run {
     let mut watch = runtime.watch_run(id);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {

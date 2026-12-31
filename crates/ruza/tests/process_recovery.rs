@@ -126,7 +126,7 @@ fn agent_registry(dir: &Path, mode: &str) -> Registry {
     registry
 }
 
-async fn until(runtime: &Runtime, id: &str, expected: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, expected: RunStatus) -> ruza::Run {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let run = runtime.get_run(id).await.unwrap();
@@ -219,8 +219,8 @@ fn process_harness() {
             return;
         }
         let ids: Value = serde_json::from_slice(&fs::read(dir.join("ids.json")).unwrap()).unwrap();
-        let run_id = ids["run"].as_str().unwrap();
-        let approval_id = ids["approval"].as_str().unwrap();
+        let run_id = &ruza::RunId::from(ids["run"].as_str().unwrap());
+        let approval_id = &ruza::CallId::from(ids["approval"].as_str().unwrap());
         match action.as_str() {
             "approve" | "approve_agent" => {
                 runtime
@@ -245,7 +245,7 @@ fn process_harness() {
                     .iter()
                     .find(|event| event.event_type == "ruza-tool-outcome-unknown")
                     .unwrap();
-                let call = event.payload["tool_call_id"].as_str().unwrap();
+                let call = &ruza::CallId::from(event.payload["tool_call_id"].as_str().unwrap());
                 runtime
                     .resolve(
                         run_id,
@@ -548,8 +548,8 @@ fn parallel_harness() {
         }
         let ids: Value =
             serde_json::from_slice(&fs::read(dir.join("parallel-ids.json")).unwrap()).unwrap();
-        let run_id = ids["run"].as_str().unwrap();
-        let approval_id = ids["approval"].as_str().unwrap();
+        let run_id = &ruza::RunId::from(ids["run"].as_str().unwrap());
+        let approval_id = &ruza::CallId::from(ids["approval"].as_str().unwrap());
         match action.as_str() {
             "approve" => {
                 runtime
@@ -561,14 +561,16 @@ fn parallel_harness() {
             "resolve" => {
                 until(&runtime, run_id, RunStatus::OutcomeUnknown).await;
                 let events = runtime.events(run_id, 0, 100).await.unwrap();
-                let call = events
-                    .events
-                    .iter()
-                    .find(|event| event.event_type == "ruza-tool-outcome-unknown")
-                    .unwrap()
-                    .payload["tool_call_id"]
-                    .as_str()
-                    .unwrap();
+                let call = &ruza::CallId::from(
+                    events
+                        .events
+                        .iter()
+                        .find(|event| event.event_type == "ruza-tool-outcome-unknown")
+                        .unwrap()
+                        .payload["tool_call_id"]
+                        .as_str()
+                        .unwrap(),
+                );
                 runtime
                     .resolve(
                         run_id,
@@ -813,8 +815,8 @@ fn multi_agent_harness() {
         }
         let ids: Value =
             serde_json::from_slice(&fs::read(dir.join("agents-ids.json")).unwrap()).unwrap();
-        let run_id = ids["run"].as_str().unwrap();
-        let approval_id = ids["approval"].as_str().unwrap();
+        let run_id = &ruza::RunId::from(ids["run"].as_str().unwrap());
+        let approval_id = &ruza::CallId::from(ids["approval"].as_str().unwrap());
         match action.as_str() {
             "approve" => {
                 runtime
@@ -826,14 +828,16 @@ fn multi_agent_harness() {
             "resolve" => {
                 until(&runtime, run_id, RunStatus::OutcomeUnknown).await;
                 let events = runtime.events(run_id, 0, 100).await.unwrap();
-                let call = events
-                    .events
-                    .iter()
-                    .find(|event| event.event_type == "ruza-tool-outcome-unknown")
-                    .unwrap()
-                    .payload["tool_call_id"]
-                    .as_str()
-                    .unwrap();
+                let call = &ruza::CallId::from(
+                    events
+                        .events
+                        .iter()
+                        .find(|event| event.event_type == "ruza-tool-outcome-unknown")
+                        .unwrap()
+                        .payload["tool_call_id"]
+                        .as_str()
+                        .unwrap(),
+                );
                 runtime
                     .resolve(
                         run_id,
@@ -1030,8 +1034,8 @@ fn foreach_harness() {
         }
         let ids: Value =
             serde_json::from_slice(&fs::read(dir.join("foreach-ids.json")).unwrap()).unwrap();
-        let run_id = ids["run"].as_str().unwrap();
-        let approval = ids["approval"].as_str().unwrap();
+        let run_id = &ruza::RunId::from(ids["run"].as_str().unwrap());
+        let approval = &ruza::CallId::from(ids["approval"].as_str().unwrap());
         match action.as_str() {
             "approve" => {
                 runtime.approve_tool_call(run_id, approval).await.unwrap();
@@ -1041,14 +1045,16 @@ fn foreach_harness() {
                 until(&runtime, run_id, RunStatus::OutcomeUnknown).await;
                 assert!(!dir.join("item-2").exists());
                 let events = runtime.events(run_id, 0, 100).await.unwrap();
-                let call = events
-                    .events
-                    .iter()
-                    .find(|event| event.event_type == "ruza-tool-outcome-unknown")
-                    .unwrap()
-                    .payload["tool_call_id"]
-                    .as_str()
-                    .unwrap();
+                let call = &ruza::CallId::from(
+                    events
+                        .events
+                        .iter()
+                        .find(|event| event.event_type == "ruza-tool-outcome-unknown")
+                        .unwrap()
+                        .payload["tool_call_id"]
+                        .as_str()
+                        .unwrap(),
+                );
                 runtime
                     .resolve(run_id, call, Resolution::Completed { output: json!(1) })
                     .await
@@ -1341,7 +1347,7 @@ fn memory_crash_harness() {
             runtime.shutdown(Duration::from_secs(2)).await.unwrap(); return;
         }
         let ids:Value=serde_json::from_slice(&fs::read(dir.join("memory-ids.json")).unwrap()).unwrap();
-        let run_id=ids["run"].as_str().unwrap(); let approval=ids["approval"].as_str().unwrap();
+        let run_id=&ruza::RunId::from(ids["run"].as_str().unwrap()); let approval=&ruza::CallId::from(ids["approval"].as_str().unwrap());
         if action=="approve" { runtime.approve_tool_call(run_id, approval).await.unwrap(); std::future::pending::<()>().await; }
         let done=until(&runtime,run_id,RunStatus::Success).await;
         let scope=ruza::memory::MemoryScope { resource_id:ids["resource"].as_str().unwrap().into(),thread_id:Some(ids["thread"].as_str().unwrap().into()) };

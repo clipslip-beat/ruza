@@ -12,7 +12,7 @@ async fn inspect(path: &Path) -> SqlitePool {
         .unwrap()
 }
 
-async fn v11_fixture(path: &Path, archived: Option<serde_json::Value>) -> String {
+async fn v11_fixture(path: &Path, archived: Option<serde_json::Value>) -> ruza::ThreadId {
     let runtime = Runtime::open(path, Registry::new()).await.unwrap();
     let thread = runtime
         .create_thread(Some("legacy thread".into()), None)

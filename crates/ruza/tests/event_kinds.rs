@@ -45,7 +45,7 @@ fn registry() -> Registry {
         .unwrap();
     registry
 }
-async fn until(runtime: &Runtime, id: &str, expected: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, expected: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

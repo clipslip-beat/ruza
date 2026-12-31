@@ -25,7 +25,7 @@ async fn close(runtime: Runtime, path: &Path) {
 }
 
 /// A workspace written by version 21: the current schema without the compaction queue.
-async fn version_21(path: &Path) -> String {
+async fn version_21(path: &Path) -> ruza::ThreadId {
     let runtime = Runtime::open(path, Registry::new()).await.unwrap();
     let thread = runtime.create_thread(None, None).await.unwrap();
     close(runtime, path).await;

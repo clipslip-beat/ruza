@@ -281,7 +281,7 @@ impl crate::Runtime {
     /// Advances only one guardrail at a time; the next runs only after the cursor commits. Holds no locks or transactions while waiting.
     pub(super) async fn review_agent_candidate(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
         node_id: &str,
         agent: &AgentDefinition,
         owned_attempt: &std::sync::Mutex<Option<String>>,
@@ -646,7 +646,7 @@ impl crate::Runtime {
 }
 
 #[cfg(feature = "test-hooks")]
-pub(super) async fn test_barrier(phase: &str, run_id: &str, node_id: &str) -> Result<()> {
+pub(super) async fn test_barrier(phase: &str, run_id: &crate::RunId, node_id: &str) -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     static ENTERED: AtomicBool = AtomicBool::new(false);
     if std::env::var("RUZA_TEST_GUARDRAIL_PHASE").ok().as_deref() != Some(phase) {

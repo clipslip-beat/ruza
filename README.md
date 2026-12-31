@@ -161,6 +161,9 @@ Every example below runs offline with scripted models:
   takes. One input may be up to 4 MiB, over `/v1` too.
 - `request_id` makes starting idempotent: the same ID and request return the original run, a
   different request with the same ID returns a conflict. Keep it when retrying.
+- IDs have their own types: `ThreadId`, `RunId`, and `CallId`. Passing a thread's ID where a run's is
+  expected does not compile. They read like `&str` and are plain strings in JSON; turn text from
+  outside into one with `RunId::from(text)`.
 - `Runtime::events(run_id, after, limit)` pages the durable event log; `subscribe` and `watch_run`
   notify you of new commits. Reconnecting from a cursor never re-executes anything.
 - A run is `waiting`, `running`, `suspended` (approval or input), `outcome_unknown`, or terminal

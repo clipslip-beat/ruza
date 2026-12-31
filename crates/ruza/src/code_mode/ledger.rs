@@ -21,9 +21,9 @@ pub enum CodeModeCallStatus {
 /// Private nested results are queryable without becoming model messages or events.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodeModeCallRecord {
-    pub id: String,
-    pub run_id: String,
-    pub outer_call_id: String,
+    pub id: crate::CallId,
+    pub run_id: crate::RunId,
+    pub outer_call_id: crate::CallId,
     pub ordinal: u64,
     pub tool_id: String,
     pub version: Option<String>,
@@ -52,8 +52,8 @@ impl Runtime {
     /// Lists nested host invocations, optionally restricted to one script call.
     pub async fn list_code_mode_calls(
         &self,
-        run_id: &str,
-        outer_call_id: Option<&str>,
+        run_id: &crate::RunId,
+        outer_call_id: Option<&crate::CallId>,
     ) -> Result<Vec<CodeModeCallRecord>> {
         self.get_run(run_id).await?;
         let rows = sqlx::query("SELECT c.*,r.created_at AS reconciled_at FROM code_mode_calls c LEFT JOIN code_mode_resolutions r ON r.call_id=c.id WHERE c.run_id=? AND (? IS NULL OR c.outer_call_id=?) ORDER BY c.outer_call_id,c.ordinal")
@@ -175,7 +175,7 @@ impl super::execution::Host {
         if ordinal > u64::from(self.limits.max_tool_calls) {
             return Err(failure("script host call limit exceeded"));
         }
-        let id = format!("{}:code:{ordinal}", self.context.tool_call_id());
+        let id = crate::CallId::from(format!("{}:code:{ordinal}", self.context.tool_call_id()));
         let reference = self
             .tools
             .iter()
@@ -619,7 +619,7 @@ impl super::execution::Host {
                 results[index] = Some(output);
                 continue;
             }
-            let id = format!("{}:code:{ordinal}", self.context.tool_call_id());
+            let id = crate::CallId::from(format!("{}:code:{ordinal}", self.context.tool_call_id()));
             sqlx::query("INSERT INTO code_mode_calls (id,run_id,outer_call_id,ordinal,tool_id,version,input,status,output,error,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'started',NULL,NULL,?,?)")
                 .bind(&id)
                 .bind(self.context.run_id())

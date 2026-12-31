@@ -669,7 +669,10 @@ pub(crate) async fn next_schedule_deadline(
 #[derive(Clone, Debug)]
 enum ActivePrevious {
     UnboundTask(String),
-    ActiveRun { task_id: String, run_id: String },
+    ActiveRun {
+        task_id: String,
+        run_id: crate::RunId,
+    },
 }
 
 async fn latest_active_previous(

@@ -72,7 +72,7 @@ fn registry(first: Arc<AtomicUsize>, second: Arc<AtomicUsize>) -> Registry {
         .unwrap();
     registry
 }
-async fn until(runtime: &Runtime, id: &str, wanted: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, wanted: RunStatus) -> ruza::Run {
     for _ in 0..5000 {
         let run = runtime.get_run(id).await.unwrap();
         if run.status == wanted {
@@ -317,7 +317,7 @@ fn output_turn(id: &str, args: serde_json::Value) -> ScriptedTurn {
 async fn run_structured(
     turns: Vec<ScriptedTurn>,
     retries: usize,
-) -> (tempfile::TempDir, Runtime, String) {
+) -> (tempfile::TempDir, Runtime, ruza::RunId) {
     let dir = tempfile::tempdir().unwrap();
     let mut registry = Registry::new();
     let mut agent = AgentDefinition::new("structured", "1", AgentModel::Scripted { turns });

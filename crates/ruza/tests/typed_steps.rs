@@ -49,7 +49,7 @@ async fn start(runtime: &Runtime, input: Value, version: Option<&str>) -> ruza::
         .unwrap()
 }
 
-async fn until(runtime: &Runtime, id: &str, status: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -594,8 +594,8 @@ fn typed_step_process_child() {
             .unwrap();
         } else {
             let ids: Value = serde_json::from_slice(&fs::read(dir.join("ids")).unwrap()).unwrap();
-            let run = ids["run"].as_str().unwrap();
-            let call = ids["call"].as_str().unwrap();
+            let run = &ruza::RunId::from(ids["run"].as_str().unwrap());
+            let call = &ruza::CallId::from(ids["call"].as_str().unwrap());
             if action == "approve" {
                 runtime.approve_tool_call(run, call).await.unwrap();
                 std::future::pending::<()>().await;

@@ -31,7 +31,7 @@ fn is_terminal(status: &RunStatus) -> bool {
 
 pub(crate) async fn progress_ws(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
@@ -98,7 +98,7 @@ async fn drain_and_close(
 async fn stream(
     mut socket: WebSocket,
     state: AppState,
-    id: String,
+    id: ruza::RunId,
     mut progress: broadcast::Receiver<ToolProgress>,
     mut watch: RunWatch,
     already_terminal: bool,

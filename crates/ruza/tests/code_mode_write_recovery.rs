@@ -59,7 +59,7 @@ fn registry(dir: &Path, base: &str) -> Registry {
     registry
 }
 
-async fn stable(runtime: &Runtime, id: &str) -> ruza::Run {
+async fn stable(runtime: &Runtime, id: &ruza::RunId) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -81,7 +81,7 @@ fn invocations(dir: &Path) -> Vec<Value> {
         .collect()
 }
 
-async fn audit(runtime: &Runtime, dir: &Path, id: &str) -> Value {
+async fn audit(runtime: &Runtime, dir: &Path, id: &ruza::RunId) -> Value {
     let run = stable(runtime, id).await;
     let calls = runtime.list_code_mode_calls(id, None).await.unwrap();
     let observed = invocations(dir);
@@ -164,8 +164,8 @@ fn write_recovery_worker() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         if action == "inspect-admin" {
             let runtime = Runtime::open_admin(dir.join("db")).await.unwrap();
-            let id = fs::read_to_string(dir.join("run-id")).unwrap();
-            let call = fs::read_to_string(dir.join("approval-id")).unwrap();
+            let id = ruza::RunId::from(fs::read_to_string(dir.join("run-id")).unwrap());
+            let call = ruza::CallId::from(fs::read_to_string(dir.join("approval-id")).unwrap());
             let before = runtime.get_run(&id).await.unwrap();
             assert_eq!(before.status, RunStatus::Running);
             let calls = runtime.list_code_mode_calls(&id, None).await.unwrap();
@@ -238,23 +238,23 @@ fn write_recovery_worker() {
                 )
                 .await
                 .unwrap();
-            fs::write(dir.join("run-id"), &run.id).unwrap();
+            fs::write(dir.join("run-id"), run.id.as_str()).unwrap();
             let waiting = stable(&runtime, &run.id).await;
             assert_eq!(waiting.status, RunStatus::Suspended, "{waiting:?}");
             assert_eq!(waiting.pending_approvals.len(), 1);
             let approval = &waiting.pending_approvals[0];
             assert_eq!(approval.input, json!({"value":22}));
-            fs::write(dir.join("approval-id"), &approval.call_id).unwrap();
+            fs::write(dir.join("approval-id"), approval.call_id.as_str()).unwrap();
             fs::write(dir.join("waiting-ready"), "ready").unwrap();
             std::future::pending::<()>().await;
         }
-        let id = fs::read_to_string(dir.join("run-id")).unwrap();
+        let id = ruza::RunId::from(fs::read_to_string(dir.join("run-id")).unwrap());
         let call = match fs::read_to_string(dir.join("approval-id")) {
-            Ok(call) => call,
+            Ok(call) => ruza::CallId::from(call),
             Err(_) => {
                 let waiting = stable(&runtime, &id).await;
                 let call = waiting.pending_approvals[0].call_id.clone();
-                fs::write(dir.join("approval-id"), &call).unwrap();
+                fs::write(dir.join("approval-id"), call.as_str()).unwrap();
                 call
             }
         };

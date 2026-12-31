@@ -131,6 +131,7 @@ let run = runtime
 - **线程（thread）** 是一段对话；**运行（run）** 在线程上执行一个目标（Agent、工作流或单个工具）。`Runtime::start` 会持久化准入一次运行并立即返回；`generate_agent` 和 `stream_agent` 则等待或流式输出一次 Agent 运行。
 - Agent 的输入可以是字符串，对于支持图片输入的模型，也可以是片段数组：`[{"type": "text", "text": "这是什么？"}, {"type": "image", "media_type": "image/png", "data": "<base64>"}]`。图片支持 `data`、`url` 或 `file_id`，具体取决于提供方 API 的要求。单次输入最大支持 4 MiB，通过 `/v1` 调用时同样适用。
 - `request_id` 使启动具备幂等性：相同的 ID 与请求会返回原始运行，相同 ID 但请求不同则返回冲突。重试时请保留它。
+- 各类 ID 都有各自的类型：`ThreadId`、`RunId` 和 `CallId`。在需要运行 ID 的地方传入线程 ID 将无法通过编译。它们可按 `&str` 读取，在 JSON 中则是普通字符串；可使用 `RunId::from(text)` 将外部文本转换为对应的 ID。
 - `Runtime::events(run_id, after, limit)` 分页读取持久化事件日志；`subscribe` 与 `watch_run` 会通知你新的提交。从游标重连绝不会重新执行任何内容。
 - 运行状态分为 `waiting`、`running`、`suspended`（等待审批或输入）、`outcome_unknown` 或终态（`success`、`failed`、`canceled`、`tripwire`）。`Runtime::cancel` 可停止运行；`shutdown` 会在退出前排空正在进行的工作。
 - 调用 `Runtime::open` 时，中断的运行会从最近一次提交恢复。已启动但未保存结果的工具会变为 `outcome_unknown`；使用 `Runtime::resolve(run, call, Resolution::Completed { output } | Resolution::Failed { error })` 结算它们。

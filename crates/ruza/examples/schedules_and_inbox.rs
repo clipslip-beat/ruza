@@ -96,7 +96,7 @@ async fn main() -> ruza::Result<()> {
             json!("Deploy the API"),
         ))
         .await?;
-    let first_id = first.id.as_str();
+    let first_id = &first.id;
     let pending = wait_until("the approval request", move || async move {
         let run = rt.get_run(first_id).await?;
         Ok(run
@@ -117,7 +117,7 @@ async fn main() -> ruza::Result<()> {
 
     // Approving lets the first run finish; the queued request is then dispatched in order.
     runtime.approve_tool_call(&first.id, &pending).await?;
-    let (thread_id, queued_id) = (thread.id.as_str(), queued.id.as_str());
+    let (thread_id, queued_id) = (&thread.id, queued.id.as_str());
     let dispatched = wait_until("the queued request", move || async move {
         let items = rt.list_thread_inbox(thread_id).await?;
         Ok(items
@@ -129,7 +129,7 @@ async fn main() -> ruza::Result<()> {
     println!(
         "first run {:?}; queued request started run {}",
         first.status,
-        dispatched.run_id.unwrap_or_default()
+        dispatched.run_id.as_deref().unwrap_or("unknown")
     );
     if first.status != RunStatus::Success {
         return Err(ruza::Error::Internal(

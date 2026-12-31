@@ -551,7 +551,7 @@ async fn busy_thread_inbox_queues_without_conflict_and_drains_in_fifo_order() {
             if all_dispatched {
                 let mut all_done = true;
                 for idx in [0usize, 1, 3] {
-                    let run_id = items[idx].run_id.as_deref().unwrap();
+                    let run_id = items[idx].run_id.as_ref().unwrap();
                     if runtime.get_run(run_id).await.unwrap().status != RunStatus::Success {
                         all_done = false;
                         break;

@@ -15,7 +15,7 @@ fn model_turn(content: Vec<ScriptedTurn>) -> ScriptedTurn {
 fn call() -> ScriptedTurn {
     ScriptedTurn::tool_call("call", "tool", json!({"value":1}))
 }
-fn request(thread_id: String) -> StartRun {
+fn request(thread_id: ruza::ThreadId) -> StartRun {
     StartRun::new(
         "request",
         thread_id,

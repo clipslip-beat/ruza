@@ -351,7 +351,7 @@ async fn parent(runtime: &Runtime) -> ruza::Run {
         .await
         .unwrap()
 }
-async fn wait_status(runtime: &Runtime, id: &str, status: RunStatus) {
+async fn wait_status(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if runtime.get_run(id).await.unwrap().status == status {
@@ -363,7 +363,10 @@ async fn wait_status(runtime: &Runtime, id: &str, status: RunStatus) {
     .await
     .unwrap();
 }
-async fn background(runtime: &Runtime, parent: &str) -> ruza::harness::BackgroundTaskRecord {
+async fn background(
+    runtime: &Runtime,
+    parent: &ruza::RunId,
+) -> ruza::harness::BackgroundTaskRecord {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(record) = runtime

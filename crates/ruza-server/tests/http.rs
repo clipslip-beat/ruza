@@ -546,7 +546,7 @@ async fn sigterm_with_active_tool_websocket_and_slow_body_recovers_unknown() {
         .await
         .unwrap();
     let run: Value = client.post(format!("{base}/v1/runs")).json(&json!({"request_id":"fixture", "thread_id":thread["id"], "target":{"kind":"workflow", "id":"fixture"}, "input":"hello"})).send().await.unwrap().json().await.unwrap();
-    let id = run["id"].as_str().unwrap();
+    let id = &ruza::RunId::from(run["id"].as_str().unwrap());
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let events: Value = client

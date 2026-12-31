@@ -46,7 +46,7 @@ impl ObservationScope {
 async fn note_scope(
     db: &mut SqliteConnection,
     scope: ObservationScope,
-    thread_id: &str,
+    thread_id: &crate::ThreadId,
 ) -> Result<(&'static str, String)> {
     match scope {
         ObservationScope::Resource => {
@@ -57,7 +57,7 @@ async fn note_scope(
             let thread: Thread = crate::runtime::decode(&raw)?;
             Ok(("resource", thread.resource_id))
         }
-        _ => Ok(("thread", thread_id.to_owned())),
+        _ => Ok(("thread", thread_id.to_string())),
     }
 }
 impl SemanticObservationConfig {
@@ -116,10 +116,14 @@ struct Job {
     #[serde(default)]
     reflected_ids: Vec<String>,
 }
-fn thread_id(run_id: &str, phase: &str) -> String {
-    format!("obsjob:{run_id}:{phase}")
+fn thread_id(run_id: &crate::RunId, phase: &str) -> crate::ThreadId {
+    format!("obsjob:{run_id}:{phase}").into()
 }
-async fn insert_thread(db: &mut SqliteConnection, run_id: &str, phase: &str) -> Result<()> {
+async fn insert_thread(
+    db: &mut SqliteConnection,
+    run_id: &crate::RunId,
+    phase: &str,
+) -> Result<()> {
     let now = crate::runtime::now();
     let thread = Thread {
         id: thread_id(run_id, phase),
@@ -215,7 +219,7 @@ pub(crate) fn start_worker(runtime: &Runtime) -> Result<()> {
             if shutdown.is_cancelled(){break;}
             let Some(inner)=weak.upgrade() else {break};
             let rt=Runtime{inner};
-            let pending:Result<Option<(String,String,String)>>=async {
+            let pending:Result<Option<(crate::RunId,crate::ThreadId,String)>>=async {
                 let row=sqlx::query("SELECT run_id,thread_id,data FROM observation_jobs WHERE status='queued' AND json_extract(data,'$.config')=json(?) ORDER BY rowid LIMIT 1").bind(&config_key).fetch_optional(&rt.inner.pool).await?;
                 Ok(row.map(|r|(r.get(0),r.get(1),r.get(2))))
             }.await;
@@ -257,7 +261,12 @@ fn reflection_input(
     Ok((Value::String(prompt), ids))
 }
 
-async fn drive(runtime: &Runtime, run_id: &str, thread: &str, data: &str) -> Result<()> {
+async fn drive(
+    runtime: &Runtime,
+    run_id: &crate::RunId,
+    thread: &crate::ThreadId,
+    data: &str,
+) -> Result<()> {
     let mut job: Job = crate::runtime::decode(data)?;
     let request = StartRun::new(
         format!("obsjob:{run_id}:{}", job.phase),

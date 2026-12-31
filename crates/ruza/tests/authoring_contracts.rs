@@ -182,7 +182,7 @@ fn owner_registry(observed: Observations, current: usize) -> Registry {
         .unwrap();
     registry
 }
-async fn until(runtime: &Runtime, id: &str, status: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -202,7 +202,7 @@ async fn until(runtime: &Runtime, id: &str, status: RunStatus) -> ruza::Run {
     .await
     .unwrap()
 }
-async fn approve_to_completion(runtime: &Runtime, id: &str) {
+async fn approve_to_completion(runtime: &Runtime, id: &ruza::RunId) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

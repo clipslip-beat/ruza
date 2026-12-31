@@ -71,7 +71,7 @@ fn config(version: &str) -> AgentConfig {
     }
 }
 
-async fn until(runtime: &Runtime, run_id: &str, wanted: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, run_id: &ruza::RunId, wanted: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut watch = runtime.watch_run(run_id);
         loop {

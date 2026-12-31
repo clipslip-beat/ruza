@@ -146,7 +146,7 @@ impl ProcessorRequest {
 /// Contains only explicit, persistable context; excludes Runtime, credentials, and host handles.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ProcessorContext {
-    pub run_id: String,
+    pub run_id: crate::RunId,
     pub node_instance_id: String,
     pub stage: ProcessorStage,
     pub request_context: Value,
@@ -172,7 +172,7 @@ pub struct StreamText {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct OutputStepContext {
-    pub run_id: String,
+    pub run_id: crate::RunId,
     pub node_instance_id: String,
     pub turn: usize,
     pub request_number: usize,

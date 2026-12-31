@@ -17,7 +17,7 @@ pub enum SignalStatus {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SignalRecord {
     pub seq: u64,
-    pub run_id: String,
+    pub run_id: crate::RunId,
     pub signal_id: String,
     pub name: String,
     pub payload: Value,
@@ -92,7 +92,7 @@ fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SignalRecord> {
 
 pub(crate) async fn get_in_tx(
     db: &mut SqliteConnection,
-    run_id: &str,
+    run_id: &crate::RunId,
     signal_id: &str,
 ) -> Result<Option<SignalRecord>> {
     sqlx::query("SELECT * FROM signals WHERE run_id=? AND signal_id=?")
@@ -108,7 +108,7 @@ pub(crate) async fn get_in_tx(
 /// Admits a signal inside the caller's write transaction; idempotent for identical content, and conflicts cannot overwrite.
 pub(crate) async fn insert_in_tx(
     db: &mut SqliteConnection,
-    run_id: &str,
+    run_id: &crate::RunId,
     signal_id: &str,
     name: &str,
     payload: &Value,
@@ -141,7 +141,7 @@ pub(crate) async fn insert_in_tx(
 /// Reads a bounded batch of pending signals after `after_seq` in ascending `seq` order.
 pub(crate) async fn pending_in_tx(
     db: &mut SqliteConnection,
-    run_id: &str,
+    run_id: &crate::RunId,
     name: &str,
     after_seq: u64,
 ) -> Result<Vec<SignalRecord>> {
@@ -162,7 +162,7 @@ pub(crate) async fn pending_in_tx(
 /// Lists all signals for a run in admission order (payload is visible to authorized queries).
 pub(crate) async fn list_in_tx(
     db: &mut SqliteConnection,
-    run_id: &str,
+    run_id: &crate::RunId,
 ) -> Result<Vec<SignalRecord>> {
     sqlx::query("SELECT * FROM signals WHERE run_id=? ORDER BY seq")
         .bind(run_id)
@@ -176,7 +176,7 @@ pub(crate) async fn list_in_tx(
 /// Cancels unconsumed signals in the same transaction when stopping a run, returning canceled records for event publishing.
 pub(crate) async fn cancel_in_tx(
     db: &mut SqliteConnection,
-    run_id: &str,
+    run_id: &crate::RunId,
 ) -> Result<Vec<SignalRecord>> {
     let pending =
         sqlx::query("SELECT * FROM signals WHERE run_id=? AND status='pending' ORDER BY seq")
@@ -202,7 +202,7 @@ pub(crate) async fn cancel_in_tx(
 /// Only admitted signals can be consumed or rejected; the caller updates waits and emits events in the same transaction.
 pub(crate) async fn set_status_in_tx(
     db: &mut SqliteConnection,
-    run_id: &str,
+    run_id: &crate::RunId,
     signal_id: &str,
     status: SignalStatus,
     wait_id: Option<&str>,
@@ -249,11 +249,11 @@ impl ThreadInboxStatus {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ThreadInboxItem {
     pub id: String,
-    pub thread_id: String,
+    pub thread_id: crate::ThreadId,
     pub seq: u64,
     pub request_id: String,
     pub status: ThreadInboxStatus,
-    pub run_id: Option<String>,
+    pub run_id: Option<crate::RunId>,
     pub request: crate::StartRun,
     pub created_at: String,
 }
@@ -302,7 +302,7 @@ async fn get_inbox_by_request_id(
 
 pub(crate) async fn thread_has_active_run(
     db: &mut SqliteConnection,
-    thread_id: &str,
+    thread_id: &crate::ThreadId,
 ) -> Result<bool> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM runs WHERE thread_id=? AND json_extract(data,'$.status') IN ('waiting','queued','running','suspended','waiting_approval','outcome_unknown')",
@@ -316,11 +316,11 @@ pub(crate) async fn thread_has_active_run(
 pub(crate) async fn due_inbox_threads(
     db: &mut SqliteConnection,
     limit: u32,
-    in_flight: &std::sync::Mutex<std::collections::HashSet<String>>,
-) -> Result<Vec<String>> {
+    in_flight: &std::sync::Mutex<std::collections::HashSet<crate::ThreadId>>,
+) -> Result<Vec<crate::ThreadId>> {
     let in_flight_len = in_flight.lock().map(|g| g.len()).unwrap_or(0);
     let fetch_limit = i64::from(limit).saturating_add(i64::try_from(in_flight_len).unwrap_or(0));
-    let rows: Vec<String> = sqlx::query_scalar(
+    let rows: Vec<crate::ThreadId> = sqlx::query_scalar(
         "SELECT i.thread_id FROM thread_inbox i JOIN threads t ON t.id=i.thread_id WHERE i.status='queued' AND COALESCE(json_extract(t.data,'$.archived'),0)=0 AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.thread_id=i.thread_id AND json_extract(r.data,'$.status') IN ('waiting','queued','running','suspended','waiting_approval','outcome_unknown')) GROUP BY i.thread_id ORDER BY MIN(i.seq),i.thread_id LIMIT ?",
     )
     .bind(fetch_limit)
@@ -338,7 +338,7 @@ impl crate::Runtime {
     /// Submits a durable signal to a run, delegating to [`crate::Runtime::ruza_submit_signal`].
     pub async fn submit_signal(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
         signal_id: &str,
         name: &str,
         payload: Value,
@@ -352,7 +352,7 @@ impl crate::Runtime {
     }
 
     /// Lists all signals for a run in admission order, delegating to [`crate::Runtime::ruza_signals`].
-    pub async fn signals(&self, run_id: &str) -> Result<Vec<SignalRecord>> {
+    pub async fn signals(&self, run_id: &crate::RunId) -> Result<Vec<SignalRecord>> {
         self.ruza_signals(run_id).await
     }
 
@@ -621,7 +621,10 @@ impl crate::Runtime {
     }
 
     /// Lists all inbox items for a thread in ascending `seq` order.
-    pub async fn list_thread_inbox(&self, thread_id: &str) -> Result<Vec<ThreadInboxItem>> {
+    pub async fn list_thread_inbox(
+        &self,
+        thread_id: &crate::ThreadId,
+    ) -> Result<Vec<ThreadInboxItem>> {
         if sqlx::query("SELECT id FROM threads WHERE id=?")
             .bind(thread_id)
             .fetch_optional(&self.inner.pool)
@@ -692,7 +695,7 @@ impl crate::Runtime {
     }
 
     /// Dispatches the head queued inbox item(s) on `thread_id` in strict FIFO `seq` order whenever the thread is idle.
-    pub(crate) async fn dispatch_thread_inbox(&self, thread_id: &str) -> Result<()> {
+    pub(crate) async fn dispatch_thread_inbox(&self, thread_id: &crate::ThreadId) -> Result<()> {
         loop {
             if self.inner.shutdown.is_cancelled() {
                 return Ok(());
@@ -948,24 +951,24 @@ mod tests {
             .execute(&mut db)
             .await
             .unwrap();
-        let first = insert_in_tx(&mut db, "run", "one", "event", &json!(1))
+        let first = insert_in_tx(&mut db, &"run".into(), "one", "event", &json!(1))
             .await
             .unwrap();
         assert_eq!(
-            insert_in_tx(&mut db, "run", "one", "event", &json!(1))
+            insert_in_tx(&mut db, &"run".into(), "one", "event", &json!(1))
                 .await
                 .unwrap(),
             first
         );
         assert!(matches!(
-            insert_in_tx(&mut db, "run", "one", "event", &json!(2)).await,
+            insert_in_tx(&mut db, &"run".into(), "one", "event", &json!(2)).await,
             Err(Error::Conflict(_))
         ));
-        insert_in_tx(&mut db, "run", "two", "event", &json!(2))
+        insert_in_tx(&mut db, &"run".into(), "two", "event", &json!(2))
             .await
             .unwrap();
         assert_eq!(
-            pending_in_tx(&mut db, "run", "event", 0)
+            pending_in_tx(&mut db, &"run".into(), "event", 0)
                 .await
                 .unwrap()
                 .iter()
@@ -973,17 +976,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["one", "two"]
         );
-        set_status_in_tx(&mut db, "run", "one", SignalStatus::Rejected, None, None)
-            .await
-            .unwrap();
+        set_status_in_tx(
+            &mut db,
+            &"run".into(),
+            "one",
+            SignalStatus::Rejected,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            pending_in_tx(&mut db, "run", "event", 0).await.unwrap()[0].signal_id,
+            pending_in_tx(&mut db, &"run".into(), "event", 0)
+                .await
+                .unwrap()[0]
+                .signal_id,
             "two"
         );
         assert!(matches!(
             insert_in_tx(
                 &mut db,
-                "run",
+                &"run".into(),
                 "large",
                 "event",
                 &json!("x".repeat(16 * 1024))

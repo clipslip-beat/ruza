@@ -219,16 +219,16 @@ async fn legacy_migration_preserves_identifiers_states_and_backup() {
         })
         .unwrap();
     let runtime = Runtime::open(&path, registry).await.unwrap();
-    let waiting = runtime.get_run("waiting").await.unwrap();
+    let waiting = runtime.get_run(&"waiting".into()).await.unwrap();
     assert_eq!(waiting.status, RunStatus::Suspended);
     assert_eq!(waiting.pending_approvals[0].id, "approval-1");
     assert_eq!(waiting.pending_approvals[0].call_id, "call-waiting");
     assert_eq!(
-        runtime.get_run("done").await.unwrap().status,
+        runtime.get_run(&"done".into()).await.unwrap().status,
         RunStatus::Success
     );
     assert_eq!(
-        runtime.get_run("unknown").await.unwrap().status,
+        runtime.get_run(&"unknown".into()).await.unwrap().status,
         RunStatus::OutcomeUnknown
     );
     drop(runtime);
@@ -290,11 +290,11 @@ async fn legacy_migration_preserves_identifiers_states_and_backup() {
         .unwrap();
     let runtime = Runtime::open(&path, registry).await.unwrap();
     assert_eq!(
-        runtime.get_run("done").await.unwrap().status,
+        runtime.get_run(&"done".into()).await.unwrap().status,
         RunStatus::Success
     );
     assert_eq!(
-        runtime.get_run("unknown").await.unwrap().status,
+        runtime.get_run(&"unknown".into()).await.unwrap().status,
         RunStatus::OutcomeUnknown
     );
     assert_eq!(effects.load(Ordering::SeqCst), 0);
@@ -357,11 +357,11 @@ fn migration_cold_process() {
             .unwrap();
         let runtime = Runtime::open(path, registry).await.unwrap();
         assert_eq!(
-            runtime.get_run("done").await.unwrap().status,
+            runtime.get_run(&"done".into()).await.unwrap().status,
             RunStatus::Success
         );
         assert_eq!(
-            runtime.get_run("unknown").await.unwrap().status,
+            runtime.get_run(&"unknown".into()).await.unwrap().status,
             RunStatus::OutcomeUnknown
         );
         runtime

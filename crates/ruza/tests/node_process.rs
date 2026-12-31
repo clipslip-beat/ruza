@@ -278,7 +278,7 @@ fn node_process_worker() {
                         if run.status == RunStatus::OutcomeUnknown {
                             let page = runtime.events(&run.id, 0, 200).await.unwrap();
                             let event = page.events.iter().find(|event| event.event_type == "ruza-tool-outcome-unknown").unwrap();
-                            runtime.resolve(&run.id, event.payload["tool_call_id"].as_str().unwrap(), Resolution::Completed { output: json!("manually reconciled") }).await.unwrap();
+                            runtime.resolve(&run.id, &event.payload["tool_call_id"].as_str().unwrap().into(), Resolution::Completed { output: json!("manually reconciled") }).await.unwrap();
                         }
                     }
                 }

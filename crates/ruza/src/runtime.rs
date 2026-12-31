@@ -56,7 +56,7 @@ pub(crate) const DIRECT_TOOL_TARGET_PREFIX: &str = "__ruza_tool:";
 /// Durable usage snapshot for a shared parent-child run budget.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct BudgetUsage {
-    pub root_run_id: String,
+    pub root_run_id: crate::RunId,
     pub spec: crate::options::BudgetSpec,
     pub model_dispatches: u64,
     pub tool_attempts: u64,
@@ -92,7 +92,7 @@ pub(crate) fn validate_budget_spec(spec: &crate::options::BudgetSpec) -> Result<
 /// Atomically reserves or records shared budget usage inside the caller's write transaction.
 pub(crate) async fn reserve_budget_in_tx(
     db: &mut sqlx::SqliteConnection,
-    run_id: &str,
+    run_id: &crate::RunId,
     model_dispatches: u64,
     tool_attempts: u64,
     child_runs: u64,
@@ -107,7 +107,7 @@ pub(crate) async fn reserve_budget_in_tx(
     let Some(row) = row else {
         return Ok(());
     };
-    let root_run_id: String = row.get(0);
+    let root_run_id: crate::RunId = row.get(0);
     let spec: crate::options::BudgetSpec = decode(row.get(1))?;
     let cur_model = u64::try_from(row.get::<i64, _>(2))
         .map_err(|_| Error::Internal("invalid budget counter".into()))?;
@@ -541,8 +541,8 @@ pub(crate) struct Inner {
     >,
     pub(crate) shutdown: tokio_util::sync::CancellationToken,
     pub(crate) tasks: tokio_util::task::TaskTracker,
-    scheduled: std::sync::Mutex<std::collections::HashMap<String, bool>>,
-    verified_runs: std::sync::Mutex<std::collections::HashSet<String>>,
+    scheduled: std::sync::Mutex<std::collections::HashMap<crate::RunId, bool>>,
+    verified_runs: std::sync::Mutex<std::collections::HashSet<crate::RunId>>,
     pub(crate) has_budgets: std::sync::atomic::AtomicBool,
     pub(crate) has_schedules: std::sync::atomic::AtomicBool,
     pub(crate) has_tasks: std::sync::atomic::AtomicBool,
@@ -560,11 +560,11 @@ pub(crate) struct WriteTxn<'a> {
     tx: sqlx::Transaction<'a, sqlx::Sqlite>,
     _guard: tokio::sync::MutexGuard<'a, ()>,
     runtime: &'a Runtime,
-    watermarks: Vec<(String, u64)>,
+    watermarks: Vec<(crate::RunId, u64)>,
     wake_sched: bool,
 }
 
-fn notify_committed(runtime: &Runtime, watermarks: &[(String, u64)], wake_sched: bool) {
+fn notify_committed(runtime: &Runtime, watermarks: &[(crate::RunId, u64)], wake_sched: bool) {
     if watermarks.is_empty() {
         runtime.inner.hub.mark_dirty();
     } else {
@@ -590,7 +590,7 @@ impl<'a> WriteTxn<'a> {
     pub(crate) fn transaction(&mut self) -> &mut Transaction<'a, Sqlite> {
         &mut self.tx
     }
-    pub(crate) async fn get_run(&mut self, run_id: &str) -> Result<Run> {
+    pub(crate) async fn get_run(&mut self, run_id: &crate::RunId) -> Result<Run> {
         let row = sqlx::query("SELECT data FROM runs WHERE id=?")
             .bind(run_id)
             .fetch_optional(&mut *self.tx)
@@ -600,7 +600,10 @@ impl<'a> WriteTxn<'a> {
         project_run(&mut self.tx, &mut run).await?;
         Ok(run)
     }
-    pub(crate) async fn list_nodes(&mut self, run_id: &str) -> Result<Vec<crate::NodeInstance>> {
+    pub(crate) async fn list_nodes(
+        &mut self,
+        run_id: &crate::RunId,
+    ) -> Result<Vec<crate::NodeInstance>> {
         let rows = sqlx::query("SELECT id,kind,status,revision,input,output,error,created_at,updated_at,run_id,node_path,iteration_path FROM node_instances WHERE run_id=? ORDER BY rowid").bind(run_id).fetch_all(&mut *self.tx).await?;
         rows.iter()
             .map(|row| {
@@ -613,7 +616,10 @@ impl<'a> WriteTxn<'a> {
             })
             .collect()
     }
-    pub(crate) async fn get_stop(&mut self, run_id: &str) -> Result<Option<crate::StopIntent>> {
+    pub(crate) async fn get_stop(
+        &mut self,
+        run_id: &crate::RunId,
+    ) -> Result<Option<crate::StopIntent>> {
         let row =
             sqlx::query("SELECT stop_kind,error,requested_at FROM run_controls WHERE run_id=?")
                 .bind(run_id)
@@ -711,7 +717,7 @@ impl<'a> WriteTxn<'a> {
     }
     pub(crate) async fn request_stop(
         &mut self,
-        run_id: &str,
+        run_id: &crate::RunId,
         intent: &crate::StopIntent,
     ) -> Result<crate::StopIntent> {
         let inserted = sqlx::query("INSERT OR IGNORE INTO run_controls(run_id,stop_kind,error,requested_at) VALUES (?,?,?,?)")
@@ -872,7 +878,7 @@ impl Runtime {
         }
         runtime.apply_recovered_stops().await?;
         // The recovery scan must include previews; catalog filtering must not change background execution.
-        let active_run_ids: Vec<String> = sqlx::query_scalar(
+        let active_run_ids: Vec<crate::RunId> = sqlx::query_scalar(
             "SELECT id FROM runs WHERE json_extract(data,'$.status') IN ('waiting','running') ORDER BY rowid",
         )
         .fetch_all(&runtime.inner.pool)
@@ -998,7 +1004,10 @@ impl Runtime {
             wake_sched: false,
         })
     }
-    pub(crate) async fn list_nodes(&self, run_id: &str) -> Result<Vec<crate::NodeInstance>> {
+    pub(crate) async fn list_nodes(
+        &self,
+        run_id: &crate::RunId,
+    ) -> Result<Vec<crate::NodeInstance>> {
         let rows = sqlx::query("SELECT id,kind,status,revision,input,output,error,created_at,updated_at,run_id,node_path,iteration_path FROM node_instances WHERE run_id=? ORDER BY rowid").bind(run_id).fetch_all(&self.inner.pool).await?;
         rows.iter()
             .map(|row| {
@@ -1012,7 +1021,7 @@ impl Runtime {
             .collect()
     }
     /// Lists the persisted nodes of a run, ordered stably by path and loop iteration.
-    pub async fn nodes(&self, run_id: &str) -> Result<Vec<crate::NodeInstance>> {
+    pub async fn nodes(&self, run_id: &crate::RunId) -> Result<Vec<crate::NodeInstance>> {
         self.get_run(run_id).await?;
         let mut nodes = self.list_nodes(run_id).await?;
         nodes.sort_by(|a, b| {
@@ -1433,8 +1442,8 @@ impl Runtime {
     pub(crate) async fn begin_tool_context(
         &self,
         db: &mut sqlx::SqliteConnection,
-        run_id: &str,
-        call_id: &str,
+        run_id: &crate::RunId,
+        call_id: &crate::CallId,
         attempt_id: &str,
     ) -> Result<ToolContext> {
         let row = sqlx::query("SELECT r.request,t.data,r.data,d.data,n.id,n.kind,n.node_path,n.iteration_path,c.tool_id FROM calls c JOIN runs r ON r.id=c.run_id JOIN threads t ON t.id=r.thread_id JOIN node_instances n ON n.id=c.node_instance_id AND n.run_id=c.run_id JOIN definitions d ON d.run_id=r.id WHERE c.id=? AND c.run_id=? AND c.status='started' AND c.current_attempt_id=?")
@@ -1476,7 +1485,7 @@ impl Runtime {
                 .await?;
         let cancelled = self.inner.shutdown.child_token();
         self.inner.cancellations.lock().unwrap().insert(
-            call_id.to_owned(),
+            call_id.to_string(),
             (Some(attempt_id.to_owned()), cancelled.clone()),
         );
         Ok(ToolContext {
@@ -1495,14 +1504,14 @@ impl Runtime {
             progress: Some(self.inner.progress.clone()),
         })
     }
-    pub(crate) fn finish_tool_attempt(&self, call_id: &str, attempt_id: &str) {
+    pub(crate) fn finish_tool_attempt(&self, call_id: &crate::CallId, attempt_id: &str) {
         let removed = {
             let mut tokens = self.inner.cancellations.lock().unwrap();
             if tokens
-                .get(call_id)
+                .get(call_id.as_str())
                 .is_some_and(|(owner, _)| owner.as_deref() == Some(attempt_id))
             {
-                tokens.remove(call_id)
+                tokens.remove(call_id.as_str())
             } else {
                 None
             }
@@ -1515,13 +1524,13 @@ impl Runtime {
     pub(crate) fn has_active_token(&self, key: &str) -> bool {
         self.inner.cancellations.lock().unwrap().contains_key(key)
     }
-    pub(crate) fn cancel_tool(&self, call_id: &str) {
-        if let Some((_, token)) = self.inner.cancellations.lock().unwrap().get(call_id) {
+    pub(crate) fn cancel_tool(&self, key: &str) {
+        if let Some((_, token)) = self.inner.cancellations.lock().unwrap().get(key) {
             token.cancel();
         }
     }
-    pub(crate) fn finish_tool(&self, call_id: &str) {
-        let removed = self.inner.cancellations.lock().unwrap().remove(call_id);
+    pub(crate) fn finish_tool(&self, key: &str) {
+        let removed = self.inner.cancellations.lock().unwrap().remove(key);
         if let Some((_, token)) = removed {
             token.cancel();
         }
@@ -1547,7 +1556,7 @@ impl Runtime {
         }
         let time = now();
         let thread = Thread {
-            id: typed_id(IdKind::Thread),
+            id: typed_id(IdKind::Thread).into(),
             title: title.unwrap_or_default(),
             archived: false,
             resource_id: resource_id.unwrap_or_else(|| "local".into()),
@@ -1571,7 +1580,7 @@ impl Runtime {
             .iter().map(|row| decode(row.get(0))).collect()
     }
     /// Reads a thread exactly, including archived and preview threads, for recovery and scope checks.
-    pub async fn get_thread(&self, id: &str) -> Result<Thread> {
+    pub async fn get_thread(&self, id: &crate::ThreadId) -> Result<Thread> {
         let row = sqlx::query("SELECT data FROM threads WHERE id=?")
             .bind(id)
             .fetch_optional(&self.inner.pool)
@@ -1586,7 +1595,7 @@ impl Runtime {
     /// Atomically updates thread metadata; does not cancel runs, delete messages or change the tool ledger.
     pub async fn update_thread(
         &self,
-        id: &str,
+        id: &crate::ThreadId,
         title: Option<String>,
         archived: Option<bool>,
     ) -> Result<Thread> {
@@ -1627,10 +1636,14 @@ impl Runtime {
         tx.commit().await?;
         Ok(thread)
     }
-    pub async fn list_runs(&self, thread_id: Option<&str>) -> Result<Vec<Run>> {
+    pub async fn list_runs(&self, thread_id: Option<&crate::ThreadId>) -> Result<Vec<Run>> {
         self.read_runs(thread_id, false).await
     }
-    async fn read_runs(&self, thread_id: Option<&str>, include_previews: bool) -> Result<Vec<Run>> {
+    async fn read_runs(
+        &self,
+        thread_id: Option<&crate::ThreadId>,
+        include_previews: bool,
+    ) -> Result<Vec<Run>> {
         let mut tx = self.inner.pool.begin().await?;
         let rows = sqlx::query("SELECT data FROM runs WHERE (? IS NULL OR thread_id=?) AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.id=runs.thread_id AND json_extract(t.data,'$.resource_id') GLOB 'obsjob:*') AND (? OR ? IS NOT NULL OR NOT EXISTS (SELECT 1 FROM agent_previews p WHERE p.thread_id=runs.thread_id)) ORDER BY rowid")
             .bind(thread_id).bind(thread_id).bind(include_previews).bind(thread_id)
@@ -1647,7 +1660,7 @@ impl Runtime {
     /// Finds runs needing manual attention within one read snapshot, including those with other nodes running or outcomes unknown.
     pub async fn list_suspended_runs(
         &self,
-        thread_id: Option<&str>,
+        thread_id: Option<&crate::ThreadId>,
         resource_id: Option<&str>,
     ) -> Result<Vec<Run>> {
         let mut tx = self.inner.pool.begin().await?;
@@ -1665,7 +1678,7 @@ impl Runtime {
         Ok(runs)
     }
 
-    pub async fn messages(&self, thread_id: &str) -> Result<Vec<Message>> {
+    pub async fn messages(&self, thread_id: &crate::ThreadId) -> Result<Vec<Message>> {
         if thread_id.starts_with("obsjob:") {
             return Err(Error::NotFound("thread does not exist".into()));
         }
@@ -1680,7 +1693,7 @@ impl Runtime {
     /// Reads thread messages page by page; `before` and `after` cannot be combined.
     pub async fn message_page(
         &self,
-        thread_id: &str,
+        thread_id: &crate::ThreadId,
         limit: u32,
         before: Option<&str>,
         after: Option<&str>,
@@ -1742,7 +1755,7 @@ impl Runtime {
             has_more,
         })
     }
-    pub async fn get_run(&self, run_id: &str) -> Result<Run> {
+    pub async fn get_run(&self, run_id: &crate::RunId) -> Result<Run> {
         let fast_row = sqlx::query("SELECT data FROM runs WHERE id=?")
             .bind(run_id)
             .fetch_optional(&self.inner.pool)
@@ -1784,7 +1797,7 @@ impl Runtime {
     /// Queries a run's approval records, optionally filtered by status.
     pub async fn list_approvals(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
         status: Option<crate::ApprovalStatus>,
     ) -> Result<Vec<crate::Approval>> {
         let run = self.get_run(run_id).await?;
@@ -1808,7 +1821,7 @@ impl Runtime {
             })
             .collect())
     }
-    pub async fn events(&self, run_id: &str, after: u64, limit: u32) -> Result<EventPage> {
+    pub async fn events(&self, run_id: &crate::RunId, after: u64, limit: u32) -> Result<EventPage> {
         if after > i64::MAX as u64 {
             return Err(Error::Invalid("cursor out of range".into()));
         }
@@ -1958,7 +1971,7 @@ impl Runtime {
     pub async fn invoke_tool(
         &self,
         request_id: &str,
-        thread_id: &str,
+        thread_id: &crate::ThreadId,
         tool_id: &str,
         input: Value,
     ) -> Result<Run> {
@@ -1999,7 +2012,7 @@ impl Runtime {
     /// Only subsequent dispatches are counted. Use `start_with_budget` to enforce limits from admission.
     pub async fn attach_budget(
         &self,
-        root_run_id: &str,
+        root_run_id: &crate::RunId,
         spec: crate::options::BudgetSpec,
     ) -> Result<()> {
         validate_budget_spec(&spec)?;
@@ -2008,13 +2021,13 @@ impl Runtime {
             return Err(Error::ShuttingDown);
         }
         tx.get_run(root_run_id).await?;
-        let existing_root: Option<String> =
+        let existing_root: Option<crate::RunId> =
             sqlx::query_scalar("SELECT root_run_id FROM run_budget_members WHERE run_id=?")
                 .bind(root_run_id)
                 .fetch_optional(tx.db())
                 .await?;
         if let Some(existing_root) = existing_root {
-            if existing_root != root_run_id {
+            if existing_root != *root_run_id {
                 return Err(Error::Conflict(
                     "run already belongs to a parent budget".into(),
                 ));
@@ -2052,7 +2065,7 @@ impl Runtime {
         Ok(())
     }
     /// Reads the shared budget usage for a root or delegated member run, if attached.
-    pub async fn get_budget_usage(&self, run_id: &str) -> Result<Option<BudgetUsage>> {
+    pub async fn get_budget_usage(&self, run_id: &crate::RunId) -> Result<Option<BudgetUsage>> {
         if sqlx::query("SELECT id FROM runs WHERE id=?")
             .bind(run_id)
             .fetch_optional(&self.inner.pool)
@@ -2088,7 +2101,7 @@ impl Runtime {
     pub(crate) async fn reserve_budget_in_tx(
         &self,
         db: &mut sqlx::SqliteConnection,
-        run_id: &str,
+        run_id: &crate::RunId,
         model_dispatches: u64,
         tool_attempts: u64,
         child_runs: u64,
@@ -2411,7 +2424,7 @@ impl Runtime {
             let mut background_snapshot: Option<Value> = None;
             let mut completion_parent = None;
             if let Some(row) = background {
-                let parent_id: String = row.get(1);
+                let parent_id: crate::RunId = row.get(1);
                 if task_id == Some(row.get::<String, _>(0).as_str()) {
                     if row.get::<i64, _>(4) != 0 {
                         return Err(Error::Conflict("background task is canceled".into()));
@@ -2512,7 +2525,7 @@ impl Runtime {
                             "request_id already used for a different preview request".into(),
                         ));
                     }
-                    return self.get_run(row.get(2)).await;
+                    return self.get_run(&row.get(2)).await;
                 }
                 let mut db = self.inner.pool.acquire().await?;
                 let draft = crate::config::get_draft(&mut db, agent_id)
@@ -2681,7 +2694,7 @@ impl Runtime {
                         "judge request does not match frozen mapping".into(),
                     ));
                 }
-                let target_id = case.run_id.as_deref().ok_or_else(|| {
+                let target_id = case.run_id.as_ref().ok_or_else(|| {
                     Error::Conflict("experiment target run does not exist".into())
                 })?;
                 let target = self.get_run(target_id).await?;
@@ -2869,7 +2882,7 @@ impl Runtime {
             bound_target.version = Some(bound_version);
             let time = now();
             let mut run = Run {
-                id: typed_id(IdKind::Run),
+                id: typed_id(IdKind::Run).into(),
                 thread_id: request.thread_id.clone(),
                 target: bound_target,
                 status: RunStatus::Waiting,
@@ -3404,7 +3417,7 @@ impl Runtime {
         }
         Ok(self.inner.tasks.spawn(future))
     }
-    pub(crate) fn schedule(&self, run_id: String) {
+    pub(crate) fn schedule(&self, run_id: crate::RunId) {
         if self.inner.shutdown.is_cancelled() {
             return;
         }
@@ -3477,7 +3490,7 @@ impl Runtime {
             }
         });
     }
-    async fn cleanup_panicked_root_agent(&self, run_id: &str) -> Result<()> {
+    async fn cleanup_panicked_root_agent(&self, run_id: &crate::RunId) -> Result<()> {
         let calls = sqlx::query_scalar::<_, String>("SELECT id FROM calls WHERE run_id=?")
             .bind(run_id)
             .fetch_all(&self.inner.pool)
@@ -3504,7 +3517,7 @@ impl Runtime {
             .await?;
         Ok(())
     }
-    async fn handle_drive_error(&self, run_id: &str, error: &Error) -> Result<()> {
+    async fn handle_drive_error(&self, run_id: &crate::RunId, error: &Error) -> Result<()> {
         // Stopping the process is not a run failure: the run stays as committed and resumes on
         // the next open.
         if matches!(error, Error::ShuttingDown) {
@@ -3566,7 +3579,7 @@ impl Runtime {
     }
     pub(crate) async fn sync_attempt(
         tx: &mut Transaction<'_, Sqlite>,
-        call_id: &str,
+        call_id: &crate::CallId,
         status: &str,
         error: Option<&ErrorBody>,
     ) -> Result<()> {
@@ -3576,7 +3589,7 @@ impl Runtime {
     }
     pub(crate) async fn sync_call_node(
         tx: &mut Transaction<'_, Sqlite>,
-        call_id: &str,
+        call_id: &crate::CallId,
         status: crate::NodeStatus,
         output: Option<&Value>,
         error: Option<&ErrorBody>,
@@ -3588,7 +3601,7 @@ impl Runtime {
         let node_id: String = row.get(0);
         let kind: crate::NodeKind = decode(row.get(1))?;
         if kind == crate::NodeKind::Agent {
-            let run_id: String = row.get(2);
+            let run_id: crate::RunId = row.get(2);
             Self::reconcile_agent_scope(tx, &run_id, &node_id).await?;
         } else {
             sqlx::query("UPDATE node_instances SET status=?,output=?,error=?,revision=revision+1,updated_at=? WHERE id=?")
@@ -3601,7 +3614,7 @@ impl Runtime {
     pub(crate) async fn cancel_read_in_tx(
         tx: &mut Transaction<'_, Sqlite>,
         run: &mut Run,
-        call_id: &str,
+        call_id: &crate::CallId,
     ) -> Result<()> {
         sqlx::query("UPDATE calls SET status='cancelled' WHERE id=? AND status='started'")
             .bind(call_id)
@@ -3630,7 +3643,7 @@ impl Runtime {
             .begin_with(crate::runtime::BEGIN_WRITE)
             .await?;
         for call in calls {
-            let call_id: String = call.get(0);
+            let call_id: crate::CallId = call.get(0);
             let tool_id: String = call.get(1);
             let input: Value = decode(call.get(2))?;
             sqlx::query("UPDATE calls SET status='unknown' WHERE id=? AND status='started'")
@@ -3669,7 +3682,7 @@ impl Runtime {
         .fetch_all(&self.inner.pool)
         .await?;
         for row in rows {
-            let run_id: String = row.get(0);
+            let run_id: crate::RunId = row.get(0);
             let kind: crate::StopKind = decode(row.get(1))?;
             let mut run = self.get_run(&run_id).await?;
             if !matches!(
@@ -3713,7 +3726,7 @@ impl Runtime {
             .fetch_all(&mut *tx).await?;
         for row in recovered {
             if row.get::<String, _>(2) == "script_waiting" {
-                let run_id: String = row.get(1);
+                let run_id: crate::RunId = row.get(1);
                 let data: String = sqlx::query_scalar("SELECT data FROM runs WHERE id=?")
                     .bind(&run_id)
                     .fetch_one(&mut *tx)
@@ -3731,7 +3744,7 @@ impl Runtime {
             .fetch_all(&self.inner.pool)
             .await?;
         for row in rows {
-            let mut run = self.get_run(row.get(0)).await?;
+            let mut run = self.get_run(&row.get(0)).await?;
             self.mark_started_unknown(&mut run).await?;
         }
         let mut tx = self
@@ -3746,14 +3759,14 @@ impl Runtime {
                 .fetch_all(&mut *tx)
                 .await?;
         for row in orphaned {
-            let run_id: String = row.get(0);
+            let run_id: crate::RunId = row.get(0);
             let node_id: String = row.get(1);
             Self::reconcile_agent_scope(&mut tx, &run_id, &node_id).await?;
         }
         let scripts = sqlx::query("SELECT DISTINCT run_id,node_instance_id FROM calls WHERE status IN ('script_waiting','script_ready')")
             .fetch_all(&mut *tx).await?;
         for row in scripts {
-            let run_id: String = row.get(0);
+            let run_id: crate::RunId = row.get(0);
             let node_id: String = row.get(1);
             Self::reconcile_agent_scope(&mut tx, &run_id, &node_id).await?;
             let data: String = sqlx::query_scalar("SELECT data FROM runs WHERE id=?")
@@ -3928,7 +3941,7 @@ impl Runtime {
         tx.commit().await?;
         Ok(())
     }
-    async fn drive(&self, run_id: &str) -> Result<()> {
+    async fn drive(&self, run_id: &crate::RunId) -> Result<()> {
         if self.inner.shutdown.is_cancelled() {
             return Ok(());
         }
@@ -3983,7 +3996,7 @@ impl Runtime {
         }
     }
 
-    async fn drive_direct_tool(&self, run_id: &str) -> Result<()> {
+    async fn drive_direct_tool(&self, run_id: &crate::RunId) -> Result<()> {
         if self.inner.shutdown.is_cancelled() {
             return Ok(());
         }
@@ -4117,9 +4130,9 @@ impl Runtime {
                 if status != "approved" {
                     return Ok(());
                 }
-                row.get::<String, _>(0)
+                row.get::<crate::CallId, _>(0)
             } else {
-                let call_id = typed_id(IdKind::Call);
+                let call_id = crate::CallId::from(typed_id(IdKind::Call));
                 sqlx::query("INSERT INTO calls (id,run_id,step_index,tool_id,version,input,status,output,node_instance_id,turn_id,call_index) VALUES (?,?,0,?,?,?,?,NULL,?,0,0)")
                     .bind(&call_id)
                     .bind(&run.id)
@@ -4798,7 +4811,11 @@ impl Runtime {
         Ok(())
     }
     /// Approves a logical tool call in the given run; resubmitting the same decision returns the persisted original.
-    pub async fn approve_tool_call(&self, run_id: &str, tool_call_id: &str) -> Result<Approval> {
+    pub async fn approve_tool_call(
+        &self,
+        run_id: &crate::RunId,
+        tool_call_id: &crate::CallId,
+    ) -> Result<Approval> {
         self.decide_tool_call(run_id, tool_call_id, Decision::Approve, None)
             .await
     }
@@ -4806,8 +4823,8 @@ impl Runtime {
     /// Rejects a tool call; the reason is public and fed back to the Agent model, and the rejected tool is not executed.
     pub async fn decline_tool_call(
         &self,
-        run_id: &str,
-        tool_call_id: &str,
+        run_id: &crate::RunId,
+        tool_call_id: &crate::CallId,
         reason: Option<String>,
     ) -> Result<Approval> {
         if reason.as_ref().is_some_and(|value| value.len() > 4096) {
@@ -4819,8 +4836,8 @@ impl Runtime {
 
     async fn decide_tool_call(
         &self,
-        run_id: &str,
-        tool_call_id: &str,
+        run_id: &crate::RunId,
+        tool_call_id: &crate::CallId,
         decision: Decision,
         reason: Option<String>,
     ) -> Result<Approval> {
@@ -4990,8 +5007,14 @@ impl Runtime {
                 .fetch_all(&mut *tx)
                 .await?;
             for row in started {
-                let call_id: String = row.get(0);
-                if let Some((_, token)) = self.inner.cancellations.lock().unwrap().get(&call_id) {
+                let call_id: crate::CallId = row.get(0);
+                if let Some((_, token)) = self
+                    .inner
+                    .cancellations
+                    .lock()
+                    .unwrap()
+                    .get(call_id.as_str())
+                {
                     token.cancel();
                 }
             }
@@ -5046,8 +5069,8 @@ impl Runtime {
     async fn decide_code_mode_call(
         &self,
         mut tx: Transaction<'_, Sqlite>,
-        run_id: &str,
-        call_id: &str,
+        run_id: &crate::RunId,
+        call_id: &crate::CallId,
         decision: Decision,
         reason: Option<String>,
     ) -> Result<Approval> {
@@ -5065,7 +5088,7 @@ impl Runtime {
         if approval.status != ApprovalStatus::Pending {
             return Err(Error::Conflict("approval decision conflict".into()));
         }
-        let outer_id: String = row.get(5);
+        let outer_id: crate::CallId = row.get(5);
         let source: String = row.get(8);
         let outer_input: Value = decode(row.get(7))?;
         let tools: Vec<crate::DefinitionRef> = decode(row.get(9))?;
@@ -5179,7 +5202,7 @@ impl Runtime {
                     .fetch_all(&self.inner.pool)
                     .await?;
                 for row in rows {
-                    let mut run = self.get_run(row.get(0)).await?;
+                    let mut run = self.get_run(&row.get(0)).await?;
                     self.mark_started_unknown(&mut run).await?;
                 }
                 self.inner.tasks.close();
@@ -5204,7 +5227,7 @@ impl Runtime {
     /// Runs an equality score on a completed run and durably commits a `score.completed` event.
     pub async fn score_exact(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
         scorer_id: &str,
         expected: Value,
     ) -> Result<crate::Score> {
@@ -5248,7 +5271,7 @@ impl Runtime {
         Ok(score)
     }
     /// Requests cooperative cancellation; tools that started with unknown results move to outcome unknown.
-    pub async fn cancel(&self, run_id: &str) -> Result<Run> {
+    pub async fn cancel(&self, run_id: &crate::RunId) -> Result<Run> {
         let _guard = self.inner.gate.lock().await;
         let mut run = self.get_run(run_id).await?;
         if run.status == RunStatus::Canceled {
@@ -5298,10 +5321,16 @@ impl Runtime {
         .fetch_all(&mut *tx)
         .await?;
         for call in calls {
-            let call_id: String = call.get(0);
+            let call_id: crate::CallId = call.get(0);
             let tool_id: String = call.get(1);
             let input: Value = decode(call.get(2))?;
-            if let Some((_, token)) = self.inner.cancellations.lock().unwrap().get(&call_id) {
+            if let Some((_, token)) = self
+                .inner
+                .cancellations
+                .lock()
+                .unwrap()
+                .get(call_id.as_str())
+            {
                 token.cancel();
             }
             let version: String = call.get(3);
@@ -5490,7 +5519,7 @@ impl Runtime {
     /// Whether a durable stop was requested: such a run settles what it started and runs nothing more.
     pub(crate) async fn stop_requested(
         db: &mut sqlx::SqliteConnection,
-        run_id: &str,
+        run_id: &crate::RunId,
     ) -> Result<bool> {
         Ok(
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run_controls WHERE run_id=?)")
@@ -5503,7 +5532,7 @@ impl Runtime {
     /// Output schema a tool was frozen with when the run started, for runs that outlive their registry.
     async fn frozen_output_schema(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
         tool_id: &str,
         version: &str,
     ) -> Result<Option<Value>> {
@@ -5534,7 +5563,7 @@ impl Runtime {
     /// that is ending may not, so its output is checked against the schema it was started with.
     pub(crate) async fn validate_resolved_output(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
         tool_id: &str,
         version: &str,
         ending: bool,
@@ -5558,8 +5587,8 @@ impl Runtime {
     /// requested; both work even when the definition changed or is no longer registered.
     pub async fn resolve(
         &self,
-        run_id: &str,
-        call_id: &str,
+        run_id: &crate::RunId,
+        call_id: &crate::CallId,
         resolution: Resolution,
     ) -> Result<Run> {
         let _guard = self.inner.gate.lock().await;
@@ -6687,9 +6716,9 @@ mod runtime_extension_tests {
             .lock()
             .unwrap()
             .insert("call_1".into(), (Some("att_1".into()), child.clone()));
-        runtime.finish_tool_attempt("call_1", "wrong_attempt");
+        runtime.finish_tool_attempt(&"call_1".into(), "wrong_attempt");
         assert!(!child.is_cancelled());
-        runtime.finish_tool_attempt("call_1", "att_1");
+        runtime.finish_tool_attempt(&"call_1".into(), "att_1");
         assert!(child.is_cancelled());
         runtime
             .shutdown(std::time::Duration::from_secs(2))

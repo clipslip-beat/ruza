@@ -117,7 +117,7 @@ where
         .unwrap();
     assert_eq!(first.status(), 202);
     let run: Value = first.json().await.unwrap();
-    let id = run["id"].as_str().unwrap();
+    let id = &ruza::RunId::from(run["id"].as_str().unwrap());
     let again: Value = client
         .post(format!("{base}/v1/runs"))
         .bearer_auth("secret")

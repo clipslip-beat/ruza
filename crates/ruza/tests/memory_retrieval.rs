@@ -375,7 +375,11 @@ fn memory_tool_registry(
     registry
 }
 
-async fn await_memory_status(runtime: &Runtime, id: &str, desired: ruza::RunStatus) -> ruza::Run {
+async fn await_memory_status(
+    runtime: &Runtime,
+    id: &ruza::RunId,
+    desired: ruza::RunStatus,
+) -> ruza::Run {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

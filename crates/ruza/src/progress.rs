@@ -16,8 +16,8 @@ pub const MAX_PROGRESS_CHARS: usize = 4096;
 /// One chunk of output from a running tool call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ToolProgress {
-    pub run_id: String,
-    pub call_id: String,
+    pub run_id: crate::RunId,
+    pub call_id: crate::CallId,
     pub text: String,
 }
 
@@ -27,7 +27,7 @@ pub type ProgressUpdate = ToolProgress;
 #[derive(Clone)]
 pub(crate) struct ProgressHub {
     sender: broadcast::Sender<ToolProgress>,
-    runs: Arc<Mutex<HashMap<String, broadcast::Sender<ToolProgress>>>>,
+    runs: Arc<Mutex<HashMap<crate::RunId, broadcast::Sender<ToolProgress>>>>,
 }
 
 impl Default for ProgressHub {
@@ -40,7 +40,7 @@ impl Default for ProgressHub {
 }
 
 impl ProgressHub {
-    pub(crate) fn publish(&self, run_id: &str, call_id: &str, text: &str) {
+    pub(crate) fn publish(&self, run_id: &crate::RunId, call_id: &crate::CallId, text: &str) {
         if text.is_empty() {
             return;
         }
@@ -95,7 +95,7 @@ impl ProgressHub {
         self.sender.subscribe()
     }
 
-    pub fn subscribe_run(&self, run_id: &str) -> broadcast::Receiver<ProgressUpdate> {
+    pub fn subscribe_run(&self, run_id: &crate::RunId) -> broadcast::Receiver<ProgressUpdate> {
         let mut runs = self
             .runs
             .lock()
@@ -119,7 +119,10 @@ impl crate::Runtime {
     /// Subscribes to live tool output for a single run without waking on unrelated runs.
     ///
     /// Best-effort and in-memory only: slow subscribers lose lines and nothing is replayed.
-    pub fn subscribe_run_progress(&self, run_id: &str) -> broadcast::Receiver<ToolProgress> {
+    pub fn subscribe_run_progress(
+        &self,
+        run_id: &crate::RunId,
+    ) -> broadcast::Receiver<ToolProgress> {
         self.inner.progress.subscribe_run(run_id)
     }
 }
@@ -131,9 +134,13 @@ mod tests {
     #[tokio::test]
     async fn publishes_bounded_text_to_subscribers_only() {
         let hub = ProgressHub::default();
-        hub.publish("run", "call", "dropped without subscribers");
+        hub.publish(&"run".into(), &"call".into(), "dropped without subscribers");
         let mut receiver = hub.subscribe();
-        hub.publish("run", "call", &"é".repeat(MAX_PROGRESS_CHARS + 10));
+        hub.publish(
+            &"run".into(),
+            &"call".into(),
+            &"é".repeat(MAX_PROGRESS_CHARS + 10),
+        );
         let progress = receiver.recv().await.unwrap();
         assert_eq!(progress.text.chars().count(), MAX_PROGRESS_CHARS);
         assert!(receiver.try_recv().is_err());
@@ -144,31 +151,31 @@ mod tests {
         let hub = ProgressHub::default();
         let publisher = hub.clone();
 
-        let mut run_a = hub.subscribe_run("run-a");
-        let run_b = hub.subscribe_run("run-b");
+        let mut run_a = hub.subscribe_run(&"run-a".into());
+        let run_b = hub.subscribe_run(&"run-b".into());
         assert_eq!(hub.tracked_runs(), 2);
 
-        publisher.publish("run-b", "call-b", "other run output");
+        publisher.publish(&"run-b".into(), &"call-b".into(), "other run output");
         assert!(run_a.try_recv().is_err());
 
-        publisher.publish("run-a", "call-a", "watched run output");
+        publisher.publish(&"run-a".into(), &"call-a".into(), "watched run output");
         let received = run_a.recv().await.unwrap();
         assert_eq!(received.run_id, "run-a");
         assert_eq!(received.call_id, "call-a");
         assert_eq!(received.text, "watched run output");
 
         let mut global = hub.subscribe();
-        publisher.publish("run-a", "call-a", "both channels");
+        publisher.publish(&"run-a".into(), &"call-a".into(), "both channels");
         assert_eq!(run_a.recv().await.unwrap().text, "both channels");
         assert_eq!(global.recv().await.unwrap().text, "both channels");
 
         drop(run_b);
-        publisher.publish("run-b", "call-b", "prunes dead run-b");
+        publisher.publish(&"run-b".into(), &"call-b".into(), "prunes dead run-b");
         assert_eq!(hub.tracked_runs(), 1);
         assert_eq!(global.recv().await.unwrap().run_id, "run-b");
 
         drop(run_a);
-        let _run_c = hub.subscribe_run("run-c");
+        let _run_c = hub.subscribe_run(&"run-c".into());
         assert_eq!(hub.tracked_runs(), 1);
     }
 }

@@ -1037,7 +1037,7 @@ mod tests {
     async fn summary_runs_cannot_call_tools_that_ordinary_runs_can() {
         use ruza::{RunStatus, StartRun, Target, TargetKind};
 
-        async fn finish(runtime: &Runtime, run_id: &str) -> ruza::Run {
+        async fn finish(runtime: &Runtime, run_id: &ruza::RunId) -> ruza::Run {
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
                     let run = runtime.get_run(run_id).await.unwrap();
@@ -1051,7 +1051,7 @@ mod tests {
             .unwrap()
         }
 
-        async fn count(runtime: &Runtime, run_id: &str, event_type: &str) -> usize {
+        async fn count(runtime: &Runtime, run_id: &ruza::RunId, event_type: &str) -> usize {
             let page = runtime.events(run_id, 0, 500).await.unwrap();
             page.events
                 .iter()

@@ -39,9 +39,9 @@ pub struct SpanRecord {
     pub trace_id: String,
     pub span_id: String,
     pub parent_span_id: Option<String>,
-    pub run_id: String,
+    pub run_id: crate::RunId,
     pub node_instance_id: Option<String>,
-    pub call_id: Option<String>,
+    pub call_id: Option<crate::CallId>,
     pub attempt_id: Option<String>,
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,7 +55,7 @@ pub struct SpanRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TraceProjection {
-    pub run_id: String,
+    pub run_id: crate::RunId,
     pub through_seq: u64,
     pub spans: Vec<SpanRecord>,
 }
@@ -291,7 +291,7 @@ impl TraceProjection {
                             parent_span_id: parent_for(node),
                             run_id: run.id.clone(),
                             node_instance_id: node.map(str::to_owned),
-                            call_id: Some(call_id.to_owned()),
+                            call_id: Some(call_id.into()),
                             attempt_id: None,
                             kind: "tool".into(),
                             tool_name: tool_name.map(str::to_owned),
@@ -375,7 +375,7 @@ impl TraceProjection {
                         parent_span_id: parent_for(node),
                         run_id: run.id.clone(),
                         node_instance_id: node.map(str::to_owned),
-                        call_id: call.map(str::to_owned),
+                        call_id: call.map(Into::into),
                         attempt_id: Some(attempt.to_owned()),
                         kind: kind.into(),
                         tool_name: tool_name.map(str::to_owned),
@@ -498,7 +498,7 @@ impl TraceProjection {
 
 impl Runtime {
     /// Reads a consistent committed snapshot within a single read-only transaction without acquiring the write latch.
-    pub async fn trace(&self, run_id: &str) -> Result<TraceProjection> {
+    pub async fn trace(&self, run_id: &crate::RunId) -> Result<TraceProjection> {
         let mut tx = self.inner.pool.begin().await?;
         let row = sqlx::query("SELECT data FROM runs WHERE id=?")
             .bind(run_id)
@@ -644,14 +644,14 @@ impl TraceProjection {
                 None => SpanId::INVALID,
             };
             let mut attributes = vec![
-                KeyValue::new("ruza.run_id", span.run_id.clone()),
+                KeyValue::new("ruza.run_id", span.run_id.to_string()),
                 KeyValue::new("ruza.status", format!("{:?}", span.status)),
             ];
             if let Some(id) = &span.node_instance_id {
                 attributes.push(KeyValue::new("ruza.node_instance_id", id.clone()));
             }
             if let Some(id) = &span.call_id {
-                attributes.push(KeyValue::new("ruza.call_id", id.clone()));
+                attributes.push(KeyValue::new("ruza.call_id", id.to_string()));
             }
             if let Some(id) = &span.attempt_id {
                 attributes.push(KeyValue::new("ruza.attempt_id", id.clone()));

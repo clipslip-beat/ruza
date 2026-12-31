@@ -466,7 +466,7 @@ pub(crate) async fn migrate(
             .fetch_all(&mut *tx)
             .await?;
         for row in runs {
-            let run_id: String = row.get(0);
+            let run_id: crate::RunId = row.get(0);
             let mut run: Value = serde_json::from_str(row.get(1))?;
             let approval = run
                 .as_object_mut()
@@ -602,7 +602,7 @@ pub(crate) async fn migrate(
                     .await?;
                 let calls = sqlx::query("SELECT id,step_index,input,status,output FROM calls WHERE run_id=? ORDER BY step_index").bind(&run_id).fetch_all(&mut *tx).await?;
                 for call in calls {
-                    let call_id: String = call.get(0);
+                    let call_id: crate::CallId = call.get(0);
                     let index: i64 = call.get(1);
                     let step = steps
                         .get(
@@ -729,7 +729,7 @@ pub(crate) async fn migrate(
                 for mapping in mappings {
                     let turn: i64 = mapping.get(0);
                     let wire: String = mapping.get(1);
-                    let call_id: String = mapping.get(2);
+                    let call_id: crate::CallId = mapping.get(2);
                     let prefix = format!("{run_id}:{turn}:");
                     let index: i64 = call_id
                         .strip_prefix(&prefix)
@@ -755,7 +755,7 @@ pub(crate) async fn migrate(
                     .await?;
                 let calls = sqlx::query("SELECT c.id,c.input,c.status,c.output,m.turn,m.rig_call_id FROM calls c LEFT JOIN agent_call_map_m1 m ON m.call_id=c.id AND m.run_id=c.run_id WHERE c.run_id=? ORDER BY m.turn,c.rowid").bind(&run_id).fetch_all(&mut *tx).await?;
                 for call in calls {
-                    let call_id: String = call.get(0);
+                    let call_id: crate::CallId = call.get(0);
                     let turn: i64 = call.get::<Option<i64>, _>(4).ok_or_else(|| {
                         Error::Conflict("legacy agent call is missing identity mapping".into())
                     })?;
@@ -788,7 +788,7 @@ pub(crate) async fn migrate(
     if legacy {
         let calls = sqlx::query("SELECT id,status FROM calls WHERE status IN ('started','unknown','completed','failed')").fetch_all(&mut *tx).await?;
         for call in calls {
-            let call_id: String = call.get(0);
+            let call_id: crate::CallId = call.get(0);
             let status: String = call.get(1);
             let attempt_id = crate::runtime::typed_id(crate::runtime::IdKind::Attempt);
             sqlx::query("UPDATE calls SET attempt_no=1,current_attempt_id=? WHERE id=?")
@@ -957,7 +957,7 @@ async fn migrate_v7(pool: &SqlitePool) -> Result<()> {
 /// sharing [`crate::events::legacy_to_public`] with the write path; single transaction, stays at v7 on failure.
 async fn migrate_v8(pool: &SqlitePool) -> Result<()> {
     let mut tx = pool.begin_with(crate::runtime::BEGIN_WRITE).await?;
-    let runs: Vec<(String, String)> = sqlx::query_as("SELECT id, data FROM runs")
+    let runs: Vec<(crate::RunId, String)> = sqlx::query_as("SELECT id, data FROM runs")
         .fetch_all(&mut *tx)
         .await?;
     for (run_id, data) in runs {

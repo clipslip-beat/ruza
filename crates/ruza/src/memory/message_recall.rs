@@ -120,7 +120,7 @@ fn embedded_text(content: &serde_json::Value) -> Option<String> {
 
 async fn prepare_messages(
     runtime: &Runtime,
-    thread_id: &str,
+    thread_id: &crate::ThreadId,
     policy: &MessageRecallPolicy,
     embedder: &dyn Embedder,
     query: &str,
@@ -402,7 +402,7 @@ mod tests {
         let message = Message {
             id: id.into(),
             thread_id: thread.id.clone(),
-            run_id: format!("old-{id}"),
+            run_id: format!("old-{id}").into(),
             role: "user".into(),
             content: content.into(),
             created_at: "2026-11-13T00:00:00Z".into(),

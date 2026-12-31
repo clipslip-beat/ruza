@@ -18,7 +18,7 @@ fn assert_typed(id: &str, prefix: &str) {
     assert_eq!(uuid.get_version_num(), 7, "expected UUIDv7: {id}");
 }
 
-async fn until(runtime: &Runtime, id: &str, status: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

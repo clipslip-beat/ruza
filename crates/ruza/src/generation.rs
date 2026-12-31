@@ -18,7 +18,7 @@ fn at_boundary(status: &RunStatus) -> bool {
 struct Observer {
     runtime: Runtime,
     notify: crate::RunWatch,
-    run_id: String,
+    run_id: crate::RunId,
     after: u64,
     pending: VecDeque<Event>,
     done: bool,
@@ -55,7 +55,10 @@ impl Runtime {
     pub async fn stream_agent(
         &self,
         request: StartRun,
-    ) -> Result<(String, impl Stream<Item = Result<Event>> + Send + 'static)> {
+    ) -> Result<(
+        crate::RunId,
+        impl Stream<Item = Result<Event>> + Send + 'static,
+    )> {
         if request.target.kind != TargetKind::Agent {
             return Err(Error::Invalid("target must be an agent".into()));
         }

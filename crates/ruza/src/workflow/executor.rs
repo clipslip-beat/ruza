@@ -5,7 +5,7 @@ use crate::{Error, Result};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-type LeafResult = (String, Option<(String, String)>, Result<()>);
+type LeafResult = (String, Option<(crate::CallId, String)>, Result<()>);
 
 /// Node paths and loop iterations are both part of the logical identity.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -625,7 +625,7 @@ async fn wait_for_run_change(watch: &mut crate::RunWatch) {
 
 impl crate::Runtime {
     /// Advances the workflow from database node snapshots; external effects are never awaited inside a write transaction.
-    pub(crate) async fn drive_workflow(&self, run_id: &str) -> Result<()> {
+    pub(crate) async fn drive_workflow(&self, run_id: &crate::RunId) -> Result<()> {
         use crate::{NodeKey, NodeKind, NodeStatus, RunStatus};
         use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
         if self.inner.shutdown.is_cancelled() {
@@ -1332,9 +1332,9 @@ impl crate::Runtime {
     /// A failed child task settles only its own node; persist the stop intent first, then wait for other in-flight nodes.
     async fn settle_failed_workflow_leaf(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
         node_id: &str,
-        identity: Option<&(String, String)>,
+        identity: Option<&(crate::CallId, String)>,
         result: Result<()>,
     ) -> Result<()> {
         use crate::runtime::decode;
@@ -1383,7 +1383,7 @@ impl crate::Runtime {
         let calls = sqlx::query("SELECT id,tool_id,input,current_attempt_id FROM calls WHERE node_instance_id=? AND status='started'")
             .bind(node_id).fetch_all(tx.db()).await?;
         for call in &calls {
-            let call_id: String = call.get(0);
+            let call_id: crate::CallId = call.get(0);
             let tool_id: String = call.get(1);
             let input: Value = decode(call.get(2))?;
             let attempt_id: Option<String> = call.get(3);
@@ -1451,13 +1451,13 @@ impl crate::Runtime {
 }
 
 struct ClaimedTool {
-    run_id: String,
+    run_id: crate::RunId,
     node: crate::NodeInstance,
     step_id: String,
     tool_id: String,
     input: Value,
     tool: crate::registry::Tool,
-    call_id: String,
+    call_id: crate::CallId,
     attempt_id: String,
     retry: super::RetryPolicy,
     attempt_no: u32,
@@ -1512,11 +1512,11 @@ impl crate::Runtime {
                 }
                 .into(),
             };
-            let call_id = typed_id(IdKind::Call);
+            let call_id = crate::CallId::from(typed_id(IdKind::Call));
             sqlx::query("INSERT OR IGNORE INTO calls (id,run_id,step_index,tool_id,version,input,status,output,node_instance_id,turn_id,call_index) VALUES (?,?,0,?,?,?,'failed',NULL,?,0,0)")
                 .bind(&call_id).bind(&run.id).bind(tool_id).bind(&tool.definition.version)
                 .bind(encode(&input)?).bind(&node.id).execute(tx.db()).await?;
-            let call_id: String = sqlx::query_scalar(
+            let call_id: crate::CallId = sqlx::query_scalar(
                 "SELECT id FROM calls WHERE node_instance_id=? AND turn_id=0 AND call_index=0",
             )
             .bind(&node.id)
@@ -1577,9 +1577,9 @@ impl crate::Runtime {
                     return Ok(None);
                 }
             }
-            row.get::<String, _>(0)
+            row.get::<crate::CallId, _>(0)
         } else {
-            let call_id = typed_id(IdKind::Call);
+            let call_id = crate::CallId::from(typed_id(IdKind::Call));
             sqlx::query("INSERT INTO calls (id,run_id,step_index,tool_id,version,input,status,output,node_instance_id,turn_id,call_index) VALUES (?,?,0,?,?,?,?,NULL,?,0,0)")
                 .bind(&call_id).bind(&run.id).bind(tool_id).bind(&tool.definition.version)
                 .bind(encode(&input)?).bind(if tool.definition.require_approval {"pending"} else {"approved"})
@@ -1686,7 +1686,7 @@ impl crate::Runtime {
         node: &crate::NodeInstance,
         step_id: &str,
         tool: &crate::registry::Tool,
-        call_id: &str,
+        call_id: &crate::CallId,
     ) -> Result<()> {
         use crate::runtime::{IdKind, decode, encode, typed_id};
         use sqlx::Row;
@@ -2841,7 +2841,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let call_id: String =
+        let call_id: crate::CallId =
             sqlx::query_scalar("SELECT id FROM calls WHERE run_id=? AND status='unknown'")
                 .bind(&run.id)
                 .fetch_one(&runtime.inner.pool)

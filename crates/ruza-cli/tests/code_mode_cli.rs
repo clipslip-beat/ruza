@@ -346,7 +346,7 @@ return {{sum: values.reduce((a, b) => a + b, 0), count: values.length}};
         .json()
         .await
         .unwrap();
-    let id = run["id"].as_str().unwrap();
+    let id = &ruza::RunId::from(run["id"].as_str().unwrap());
     let terminal: Value = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let run: Value = client
@@ -1062,7 +1062,7 @@ async fn local_resolve_waits_for_quiescence_and_admin_replays_receipts() {
             String::from_utf8_lossy(&inspect.stderr)
         );
         let unknown: Value = serde_json::from_slice(&inspect.stdout).unwrap();
-        let id = unknown[0]["id"].as_str().unwrap();
+        let id = &ruza::RunId::from(unknown[0]["id"].as_str().unwrap());
         let child = unknown[0]["unknown_calls"][0]["call_id"].as_str().unwrap();
         assert_eq!(unknown[0]["unknown_calls"][0]["tool_id"], "shell");
         let confirmed = "\"reconciled-result\"";

@@ -438,7 +438,7 @@ async fn upgraded_ws_survives_second_stream_and_shutdown_drains_tool_once() {
     let client = client();
     let thread = post(&client, format!("{base}/v1/threads"), json!({})).await;
     let run=post(&client,format!("{base}/v1/runs"),json!({"request_id":"slow","thread_id":thread["id"],"target":{"kind":"workflow","id":"slow"},"input":"initial"})).await;
-    let id = run["id"].as_str().unwrap().to_owned();
+    let id = ruza::RunId::from(run["id"].as_str().unwrap().to_owned());
     wait_status(&client, &base, &id, "suspended").await;
     let key = ticket(&client, &base, &id).await;
     let (mut socket, _) = tokio_tungstenite::connect_async(ws_url(&base, &id, 0, &key))

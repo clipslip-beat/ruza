@@ -33,7 +33,7 @@ fn registry() -> Registry {
     registry
 }
 
-async fn until(runtime: &Runtime, id: &str, status: RunStatus) {
+async fn until(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while runtime.get_run(id).await.unwrap().status != status
             || (status == RunStatus::Waiting && runtime.waits(id, true).await.unwrap().is_empty())

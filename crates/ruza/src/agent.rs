@@ -965,7 +965,7 @@ pub struct AgentDefinition {
 
 struct StreamSink<'a> {
     runtime: &'a crate::Runtime,
-    run_id: &'a str,
+    run_id: &'a crate::RunId,
     node_id: &'a str,
     attempt_id: &'a str,
     message_id: &'a str,
@@ -1867,7 +1867,7 @@ impl crate::Registry {
 }
 
 impl crate::Runtime {
-    async fn wait_agent_stop(&self, run_id: &str) -> Result<()> {
+    async fn wait_agent_stop(&self, run_id: &crate::RunId) -> Result<()> {
         // Subscribe before reading the persisted stop intent so notifications between commit and wait are not lost.
         let mut notify = self.watch_run(run_id);
         loop {
@@ -1893,7 +1893,7 @@ impl crate::Runtime {
 
     async fn persist_model_delta(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
         node_id: &str,
         attempt_id: &str,
         message_id: &str,
@@ -1947,7 +1947,7 @@ impl crate::Runtime {
         &self,
         run: &mut crate::Run,
         node_id: &str,
-        call_id: &str,
+        call_id: &crate::CallId,
         attempt_id: &str,
         state: &mut AgentCheckpoint,
         exec: rig_agent::run::ExecCall,
@@ -2458,7 +2458,7 @@ impl crate::Runtime {
         Ok(())
     }
 
-    pub(crate) async fn drive_agent(&self, run_id: &str) -> Result<()> {
+    pub(crate) async fn drive_agent(&self, run_id: &crate::RunId) -> Result<()> {
         let node_id: String = sqlx::query_scalar(
             "SELECT node_instance_id FROM agent_snapshots WHERE run_id=? LIMIT 1",
         )
@@ -2468,7 +2468,11 @@ impl crate::Runtime {
         self.drive_agent_scope(run_id, &node_id).await
     }
 
-    pub(crate) async fn drive_agent_scope(&self, run_id: &str, node_id: &str) -> Result<()> {
+    pub(crate) async fn drive_agent_scope(
+        &self,
+        run_id: &crate::RunId,
+        node_id: &str,
+    ) -> Result<()> {
         let owned_attempt = std::sync::Mutex::new(None::<String>);
         let mut drop_guard = AgentScopeDropGuard {
             runtime: self,
@@ -2619,7 +2623,7 @@ impl crate::Runtime {
 
     async fn drive_agent_scope_inner(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
         node_id: &str,
         owned_attempt: &std::sync::Mutex<Option<String>>,
     ) -> Result<()> {
@@ -3523,7 +3527,7 @@ impl crate::Runtime {
                             }
                             let map = sqlx::query("SELECT call_id,call_index FROM agent_call_map WHERE node_instance_id=? AND turn=? AND rig_call_id=?")
                                 .bind(node_id).bind(saved_turn).bind(call.id.to_string()).fetch_one(&mut *tx).await?;
-                            let call_id: String = map.get(0);
+                            let call_id: crate::CallId = map.get(0);
                             let inserted = sqlx::query("INSERT OR IGNORE INTO calls(id,run_id,step_index,tool_id,version,input,status,turn_id,call_index,node_instance_id,kind) VALUES(?,?,?,?,?,?,'waiting_child',?,?,?,'delegate')")
                                 .bind(&call_id).bind(run_id).bind(saved_turn).bind(tool_id).bind(&binding.address.agent().version).bind(encode(&input)?)
                                 .bind(saved_turn).bind(map.get::<i64,_>(1)).bind(node_id).execute(&mut *tx).await?;
@@ -3560,7 +3564,7 @@ impl crate::Runtime {
                         }
                         let map = sqlx::query("SELECT call_id,call_index FROM agent_call_map WHERE node_instance_id=? AND turn=? AND rig_call_id=?")
                             .bind(node_id).bind(saved_turn).bind(call.id.to_string()).fetch_one(&mut *tx).await?;
-                        let call_id: String = map.get(0);
+                        let call_id: crate::CallId = map.get(0);
                         let exists: i64 =
                             sqlx::query_scalar("SELECT COUNT(*) FROM calls WHERE id=?")
                                 .bind(&call_id)
@@ -3704,7 +3708,7 @@ impl crate::Runtime {
                         use rig_core::tool::ToolExecutionError;
                         struct ClaimedReadOnlyCall {
                             wire_id: String,
-                            call_id: String,
+                            call_id: crate::CallId,
                             tool_id: String,
                             tool: crate::registry::Tool,
                             input: serde_json::Value,
@@ -3751,7 +3755,7 @@ impl crate::Runtime {
                                     .bind(&wire_id)
                                     .fetch_one(&mut *tx)
                                     .await?;
-                                let call_id: String = map.get(0);
+                                let call_id: crate::CallId = map.get(0);
                                 let call_index: i64 = map.get(1);
                                 let existing = sqlx::query(
                                     "SELECT version,input,status,tool_id,kind FROM calls WHERE id=?",
@@ -4235,7 +4239,7 @@ impl crate::Runtime {
                         .ok_or_else(|| Error::Conflict("tool not in snapshot".into()))?
                         .clone();
                     let map = sqlx::query("SELECT call_id FROM agent_call_map WHERE node_instance_id=? AND turn=? AND rig_call_id=?").bind(node_id).bind(saved_turn).bind(wire_id).fetch_one(&self.inner.pool).await?;
-                    let call_id: String = map.get(0);
+                    let call_id: crate::CallId = map.get(0);
                     let existing = sqlx::query(
                         "SELECT version,input,status,output,tool_id,kind FROM calls WHERE id=?",
                     )
@@ -4963,7 +4967,7 @@ impl crate::Runtime {
     /// Rejection feedback shares the write transaction with approval decisions; lookup uses the persisted call map, not pending order.
     pub(crate) async fn decline_agent_call_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        run_id: &str,
+        run_id: &crate::RunId,
         node_id: &str,
         approval: &crate::Approval,
         reason: Option<&str>,
@@ -5025,7 +5029,7 @@ impl crate::Runtime {
 
     pub(crate) async fn reconcile_agent_scope(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        run_id: &str,
+        run_id: &crate::RunId,
         node_id: &str,
     ) -> Result<()> {
         use sqlx::Row;
@@ -5096,7 +5100,7 @@ impl crate::Runtime {
     pub(crate) async fn resolve_agent(
         &self,
         run: &mut crate::Run,
-        call_id: &str,
+        call_id: &crate::CallId,
         resolution: crate::Resolution,
         ending: bool,
     ) -> Result<bool> {
@@ -5448,7 +5452,7 @@ mod tests {
         (dir, runtime, run)
     }
 
-    async fn commit_stop_without_direct_token(runtime: &crate::Runtime, run_id: &str) {
+    async fn commit_stop_without_direct_token(runtime: &crate::Runtime, run_id: &crate::RunId) {
         let mut tx = runtime.write_tx().await.unwrap();
         tx.request_stop(
             run_id,
@@ -6421,7 +6425,7 @@ mod tests {
             .await
             .unwrap();
         runtime
-            .persist_model_delta("run", "node", "old", "message-old", "before")
+            .persist_model_delta(&"run".into(), "node", "old", "message-old", "before")
             .await
             .unwrap();
         sqlx::query("UPDATE agent_attempts SET attempt_id='new', message_id='message-new' WHERE run_id='run'")
@@ -6430,21 +6434,21 @@ mod tests {
             .unwrap();
         assert!(
             runtime
-                .persist_model_delta("run", "node", "old", "message-old", "late")
+                .persist_model_delta(&"run".into(), "node", "old", "message-old", "late")
                 .await
                 .is_err()
         );
         assert!(
             runtime
-                .persist_model_delta("run", "node", "new", "message-old", "wrong message")
+                .persist_model_delta(&"run".into(), "node", "new", "message-old", "wrong message")
                 .await
                 .is_err()
         );
         runtime
-            .persist_model_delta("run", "node", "new", "message-new", "after")
+            .persist_model_delta(&"run".into(), "node", "new", "message-new", "after")
             .await
             .unwrap();
-        let page = runtime.events("run", 0, 10).await.unwrap();
+        let page = runtime.events(&"run".into(), 0, 10).await.unwrap();
         assert_eq!(page.events.len(), 2);
         assert_eq!(page.events[0].payload["attempt_id"], "old");
         assert_eq!(page.events[1].payload["attempt_id"], "new");
@@ -6631,8 +6635,8 @@ mod tests {
             .await
             .unwrap();
         runtime.fail(&mut run, &code, message).await.unwrap();
-        let run = runtime.get_run("safety-run").await.unwrap();
-        let events = runtime.events("safety-run", 0, 10).await.unwrap();
+        let run = runtime.get_run(&"safety-run".into()).await.unwrap();
+        let events = runtime.events(&"safety-run".into(), 0, 10).await.unwrap();
         assert!(!serde_json::to_string(&run).unwrap().contains(secret));
         assert!(!serde_json::to_string(&events).unwrap().contains(secret));
         assert_eq!(run.error.unwrap().code, crate::ErrorCode::ProviderError);
@@ -6753,12 +6757,12 @@ mod tests {
             .await
             .unwrap();
         runtime
-            .drive_agent_scope("scope-run", "scope-node")
+            .drive_agent_scope(&"scope-run".into(), "scope-node")
             .await
             .unwrap();
         assert_eq!(node_status(&runtime).await, crate::NodeStatus::Canceled);
         assert_eq!(
-            runtime.get_run("scope-run").await.unwrap().status,
+            runtime.get_run(&"scope-run".into()).await.unwrap().status,
             crate::RunStatus::Canceled
         );
     }
@@ -6766,7 +6770,7 @@ mod tests {
     async fn parent_terminal_releases_prepoll_claim() {
         let (_dir, runtime) = seed_claim(crate::RunStatus::Canceled).await;
         runtime
-            .drive_agent_scope("scope-run", "scope-node")
+            .drive_agent_scope(&"scope-run".into(), "scope-node")
             .await
             .unwrap();
         assert_eq!(node_status(&runtime).await, crate::NodeStatus::Canceled);
@@ -6776,12 +6780,12 @@ mod tests {
         let (_dir, runtime) = seed_claim(crate::RunStatus::OutcomeUnknown).await;
         sqlx::query("INSERT INTO calls (id,run_id,step_index,tool_id,version,input,status) VALUES ('other','scope-run',0,'tool','1','{}','unknown')").execute(&runtime.inner.pool).await.unwrap();
         runtime
-            .drive_agent_scope("scope-run", "scope-node")
+            .drive_agent_scope(&"scope-run".into(), "scope-node")
             .await
             .unwrap();
         assert_eq!(node_status(&runtime).await, crate::NodeStatus::Pending);
         assert_eq!(
-            runtime.get_run("scope-run").await.unwrap().status,
+            runtime.get_run(&"scope-run".into()).await.unwrap().status,
             crate::RunStatus::OutcomeUnknown
         );
         let count: i64 =
@@ -6870,7 +6874,7 @@ mod tests {
     fn tool_turn() -> ScriptedTurn {
         ScriptedTurn::tool_call("same-id", "uncertain", serde_json::json!({}))
     }
-    async fn wait_status(runtime: &crate::Runtime, id: &str, wanted: crate::RunStatus) {
+    async fn wait_status(runtime: &crate::Runtime, id: &crate::RunId, wanted: crate::RunStatus) {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if runtime.get_run(id).await.unwrap().status == wanted {
@@ -7005,7 +7009,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(attempts, 0);
-        let unknown: String =
+        let unknown: crate::CallId =
             sqlx::query_scalar("SELECT id FROM calls WHERE run_id=? AND status='unknown'")
                 .bind(&run.id)
                 .fetch_one(&runtime.inner.pool)
@@ -7039,7 +7043,7 @@ mod tests {
         let current = runtime.begin_model("model:scope-node");
         assert!(
             runtime
-                .drive_agent_scope("scope-run", "scope-node")
+                .drive_agent_scope(&"scope-run".into(), "scope-node")
                 .await
                 .is_err()
         );
@@ -7265,7 +7269,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(running, 0);
-        let call: String =
+        let call: crate::CallId =
             sqlx::query_scalar("SELECT id FROM calls WHERE run_id=? AND status='unknown'")
                 .bind(&run.id)
                 .fetch_one(&runtime.inner.pool)
@@ -7535,7 +7539,7 @@ mod tests {
                 .unwrap();
         assert_eq!(node_status(&runtime).await, crate::NodeStatus::Pending);
         assert_eq!(
-            runtime.get_run("scope-run").await.unwrap().status,
+            runtime.get_run(&"scope-run".into()).await.unwrap().status,
             crate::RunStatus::OutcomeUnknown
         );
     }
@@ -7583,7 +7587,7 @@ mod tests {
             .await
             .unwrap();
         wait_status(&runtime, &run.id, crate::RunStatus::OutcomeUnknown).await;
-        let call: String =
+        let call: crate::CallId =
             sqlx::query_scalar("SELECT id FROM calls WHERE run_id=? AND status='unknown'")
                 .bind(&run.id)
                 .fetch_one(&runtime.inner.pool)

@@ -15,7 +15,11 @@ use std::{
     time::Duration,
 };
 
-async fn wait(runtime: &Runtime, id: &str, predicate: impl Fn(&ruza::Run) -> bool) -> ruza::Run {
+async fn wait(
+    runtime: &Runtime,
+    id: &ruza::RunId,
+    predicate: impl Fn(&ruza::Run) -> bool,
+) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

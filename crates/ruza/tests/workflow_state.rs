@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-async fn until(runtime: &Runtime, id: &str, wanted: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, wanted: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -304,10 +304,10 @@ fn workflow_state_process_child() {
         } else {
             let ids: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(dir.join("ids")).unwrap()).unwrap();
-            let run = ids["run"].as_str().unwrap();
+            let run = &ruza::RunId::from(ids["run"].as_str().unwrap());
             if action == "approve" {
                 runtime
-                    .approve_tool_call(run, ids["call"].as_str().unwrap())
+                    .approve_tool_call(run, &ids["call"].as_str().unwrap().into())
                     .await
                     .unwrap();
                 std::future::pending::<()>().await;
@@ -323,7 +323,7 @@ fn workflow_state_process_child() {
                         runtime
                             .resolve(
                                 run,
-                                ids["call"].as_str().unwrap(),
+                                &ids["call"].as_str().unwrap().into(),
                                 ruza::Resolution::Completed { output: json!(5) }
                             )
                             .await,

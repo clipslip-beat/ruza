@@ -137,7 +137,7 @@ fn request(id: &str, thread: &str, agent: &str) -> StartRun {
         json!("remember preference"),
     )
 }
-async fn until(runtime: &Runtime, id: &str, expected: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, expected: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -158,7 +158,7 @@ async fn until(runtime: &Runtime, id: &str, expected: RunStatus) -> ruza::Run {
     .await
     .unwrap()
 }
-async fn approve(runtime: &Runtime, id: &str) {
+async fn approve(runtime: &Runtime, id: &ruza::RunId) {
     let run = until(runtime, id, RunStatus::Suspended).await;
     runtime
         .approve_tool_call(id, &run.pending_approvals[0].call_id)
@@ -417,9 +417,9 @@ mod crash {
                 fs::write(dir.join("ids.json"),serde_json::to_vec(&json!({"run":run.id,"thread":thread.id,"approval":waiting.pending_approvals[0].call_id})).unwrap()).unwrap();
             } else {
                 let ids:Value = serde_json::from_slice(&fs::read(dir.join("ids.json")).unwrap()).unwrap();
-                let run = ids["run"].as_str().unwrap();
+                let run = &ruza::RunId::from(ids["run"].as_str().unwrap());
                 if action == "approve" {
-                    runtime.approve_tool_call(run,ids["approval"].as_str().unwrap()).await.unwrap();
+                    runtime.approve_tool_call(run,&ids["approval"].as_str().unwrap().into()).await.unwrap();
                     std::future::pending::<()>().await;
                 }
                 until(&runtime,run,RunStatus::Success).await;
@@ -431,7 +431,7 @@ mod crash {
                 } else {
                     assert!(replay.requests.lock().unwrap().is_empty(),"succeeded run must not re-request model");
                 }
-                runtime.approve_tool_call(run,ids["approval"].as_str().unwrap()).await.unwrap();
+                runtime.approve_tool_call(run,&ids["approval"].as_str().unwrap().into()).await.unwrap();
                 let scope = MemoryScope {resource_id:"owner".into(),thread_id:Some(ids["thread"].as_str().unwrap().into())};
                 let memory = runtime.get_working_memory(&scope).await.unwrap().unwrap();
                 assert_eq!((memory.revision,memory.content.as_str()),(2,"committed"));

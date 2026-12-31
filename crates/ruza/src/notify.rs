@@ -16,7 +16,7 @@ const QUERY_CHUNK: usize = 256;
 
 #[derive(Default)]
 pub(crate) struct EventHub {
-    runs: Mutex<HashMap<String, watch::Sender<u64>>>,
+    runs: Mutex<HashMap<crate::RunId, watch::Sender<u64>>>,
     dirty: Notify,
 }
 
@@ -26,14 +26,14 @@ impl EventHub {
         self.dirty.notify_one();
     }
 
-    fn subscribe(&self, run_id: &str) -> watch::Receiver<u64> {
+    fn subscribe(&self, run_id: &crate::RunId) -> watch::Receiver<u64> {
         let mut runs = self.runs.lock().unwrap();
         runs.entry(run_id.to_owned())
             .or_insert_with(|| watch::channel(0).0)
             .subscribe()
     }
 
-    fn watch(self: &Arc<Self>, run_id: &str) -> RunWatch {
+    fn watch(self: &Arc<Self>, run_id: &crate::RunId) -> RunWatch {
         RunWatch {
             rx: Some(self.subscribe(run_id)),
             hub: Arc::downgrade(self),
@@ -42,7 +42,7 @@ impl EventHub {
     }
 
     /// Returns runs that still have observers, pruning channels with no remaining watchers.
-    fn watched(&self) -> Vec<String> {
+    fn watched(&self) -> Vec<crate::RunId> {
         let mut runs = self.runs.lock().unwrap();
         runs.retain(|_, sender| sender.receiver_count() > 0);
         runs.keys().cloned().collect()
@@ -50,7 +50,7 @@ impl EventHub {
 
     /// Directly advances a single run's committed watermark in memory without querying SQLite.
     #[allow(dead_code)]
-    pub(crate) fn publish_watermark(&self, run_id: &str, seq: u64) {
+    pub(crate) fn publish_watermark(&self, run_id: &crate::RunId, seq: u64) {
         let mut runs = self.runs.lock().unwrap();
         let prune = match runs.get(run_id) {
             Some(sender) if sender.receiver_count() > 0 => {
@@ -73,7 +73,7 @@ impl EventHub {
     }
 
     /// Monotonically advances the watermark; wakes the run's observers only when `seq` increases.
-    pub(crate) fn publish(&self, seqs: &[(String, u64)]) {
+    pub(crate) fn publish(&self, seqs: &[(crate::RunId, u64)]) {
         let runs = self.runs.lock().unwrap();
         for (run_id, seq) in seqs {
             if let Some(sender) = runs.get(run_id) {
@@ -102,7 +102,7 @@ impl EventHub {
 pub struct RunWatch {
     rx: Option<watch::Receiver<u64>>,
     hub: Weak<EventHub>,
-    run_id: String,
+    run_id: crate::RunId,
 }
 
 impl Drop for RunWatch {
@@ -135,7 +135,7 @@ impl RunWatch {
 
 impl crate::Runtime {
     /// Subscribes to a single run's committed event watermark; commits on other runs will not wake it.
-    pub fn watch_run(&self, run_id: &str) -> RunWatch {
+    pub fn watch_run(&self, run_id: &crate::RunId) -> RunWatch {
         let watch = self.inner.hub.watch(run_id);
         // New observers should receive the current watermark promptly.
         self.inner.hub.mark_dirty();
@@ -178,7 +178,8 @@ async fn publish_updates(
                 "WITH watched(run_id) AS (VALUES {marks}) SELECT run_id, \
                  (SELECT MAX(seq) FROM events WHERE events.run_id=watched.run_id) FROM watched"
             );
-            let mut query = sqlx::query_as::<_, (String, Option<i64>)>(sqlx::AssertSqlSafe(sql));
+            let mut query =
+                sqlx::query_as::<_, (crate::RunId, Option<i64>)>(sqlx::AssertSqlSafe(sql));
             for run_id in chunk {
                 query = query.bind(run_id);
             }
@@ -187,7 +188,7 @@ async fn publish_updates(
                 retry = true;
                 continue;
             };
-            let seqs: Vec<(String, u64)> = rows
+            let seqs: Vec<(crate::RunId, u64)> = rows
                 .into_iter()
                 .filter_map(|(id, seq)| u64::try_from(seq?).ok().map(|seq| (id, seq)))
                 .collect();
@@ -203,22 +204,22 @@ mod tests {
     #[test]
     fn dropping_last_watch_removes_channel_without_another_commit() {
         let hub = Arc::new(EventHub::default());
-        let first = hub.watch("run");
-        let second = hub.watch("run");
+        let first = hub.watch(&"run".into());
+        let second = hub.watch(&"run".into());
         drop(first);
         assert_eq!(hub.len(), 1);
-        hub.publish_watermark("run", 4);
+        hub.publish_watermark(&"run".into(), 4);
         assert_eq!(second.last_seq(), 4);
         drop(second);
         assert_eq!(hub.len(), 0);
 
         for index in 0..1_000 {
-            let watch = hub.watch(&format!("run-{index}"));
+            let watch = hub.watch(&format!("run-{index}").into());
             drop(watch);
         }
         assert_eq!(hub.len(), 0);
-        let next = hub.watch("run");
-        hub.publish_watermark("run", 5);
+        let next = hub.watch(&"run".into());
+        hub.publish_watermark(&"run".into(), 5);
         assert_eq!(next.last_seq(), 5);
     }
 
@@ -234,9 +235,9 @@ mod tests {
             .await
             .unwrap();
         let hub = Arc::new(EventHub::default());
-        let mut watch = hub.watch("run");
-        let mut other = hub.watch("other");
-        let mut missing = hub.watch("missing");
+        let mut watch = hub.watch(&"run".into());
+        let mut other = hub.watch(&"other".into());
+        let mut missing = hub.watch(&"missing".into());
         let shutdown = tokio_util::sync::CancellationToken::new();
         let publisher = tokio::spawn(publish_updates(
             Arc::downgrade(&runtime.inner),
@@ -284,8 +285,8 @@ mod tests {
     #[tokio::test]
     async fn publish_is_monotonic_per_run_and_prunes_idle_channels() {
         let hub = EventHub::default();
-        let mut a = hub.subscribe("a");
-        let b = hub.subscribe("b");
+        let mut a = hub.subscribe(&"a".into());
+        let b = hub.subscribe(&"b".into());
         hub.publish(&[("a".into(), 3)]);
         assert!(a.has_changed().unwrap());
         assert_eq!(*a.borrow_and_update(), 3);
@@ -301,22 +302,22 @@ mod tests {
     #[tokio::test]
     async fn publish_watermark_advances_single_run_directly_and_prunes_dropped_watchers() {
         let hub = EventHub::default();
-        hub.publish_watermark("unwatched", 10);
+        hub.publish_watermark(&"unwatched".into(), 10);
         assert_eq!(hub.len(), 0);
 
-        let mut a = hub.subscribe("a");
-        let b = hub.subscribe("b");
-        hub.publish_watermark("a", 5);
+        let mut a = hub.subscribe(&"a".into());
+        let b = hub.subscribe(&"b".into());
+        hub.publish_watermark(&"a".into(), 5);
         assert!(a.has_changed().unwrap());
         assert_eq!(*a.borrow_and_update(), 5);
         assert!(!b.has_changed().unwrap());
 
-        hub.publish_watermark("a", 4);
-        hub.publish_watermark("a", 5);
+        hub.publish_watermark(&"a".into(), 4);
+        hub.publish_watermark(&"a".into(), 5);
         assert!(!a.has_changed().unwrap());
 
         drop(b);
-        hub.publish_watermark("b", 1);
+        hub.publish_watermark(&"b".into(), 1);
         assert_eq!(hub.len(), 1);
     }
 }

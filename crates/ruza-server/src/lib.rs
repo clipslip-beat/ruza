@@ -63,7 +63,7 @@ pub struct ServerConfig {
 pub struct WebhookBinding {
     name: String,
     token: String,
-    thread_id: String,
+    thread_id: ruza::ThreadId,
     target: ruza::Target,
 }
 
@@ -79,7 +79,7 @@ impl WebhookBinding {
     pub fn new(
         name: String,
         token: String,
-        thread_id: String,
+        thread_id: ruza::ThreadId,
         target: ruza::Target,
     ) -> ruza::Result<Self> {
         if !valid_hook_id(&name)
@@ -144,11 +144,11 @@ const MAX_TICKETS: usize = 1024;
 
 #[derive(Default)]
 struct TicketStore {
-    entries: HashMap<String, (String, Instant)>,
+    entries: HashMap<String, (ruza::RunId, Instant)>,
 }
 
 impl TicketStore {
-    fn issue(&mut self, run_id: String, now: Instant) -> Result<String, Error> {
+    fn issue(&mut self, run_id: ruza::RunId, now: Instant) -> Result<String, Error> {
         self.entries.retain(|_, (_, expiry)| *expiry > now);
         if self.entries.len() >= MAX_TICKETS {
             return Err(Error::Conflict(
@@ -161,10 +161,10 @@ impl TicketStore {
         Ok(ticket)
     }
 
-    fn consume(&mut self, ticket: &str, run_id: &str, now: Instant) -> bool {
+    fn consume(&mut self, ticket: &str, run_id: &ruza::RunId, now: Instant) -> bool {
         self.entries
             .remove(ticket)
-            .is_some_and(|(bound_run, expiry)| bound_run == run_id && expiry > now)
+            .is_some_and(|(bound_run, expiry)| bound_run == *run_id && expiry > now)
     }
 }
 
@@ -1171,7 +1171,7 @@ struct PublicBackgroundTaskSpec {
 struct PublicBackgroundTaskSummary {
     id: String,
     spec: PublicBackgroundTaskSpec,
-    run_id: Option<String>,
+    run_id: Option<ruza::RunId>,
     enqueue_state: Option<ruza::harness::EnqueueState>,
     created_at: String,
 }
@@ -1179,14 +1179,14 @@ struct PublicBackgroundTaskSummary {
 #[derive(serde::Serialize)]
 struct PublicBackgroundTask {
     task: PublicBackgroundTaskSummary,
-    parent_run_id: String,
-    parent_call_id: String,
-    parent_thread_id: String,
+    parent_run_id: ruza::RunId,
+    parent_call_id: ruza::CallId,
+    parent_thread_id: ruza::ThreadId,
     child_status: Option<ruza::RunStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_child: Option<ruza::harness::background::BackgroundRemoteChildRecord>,
     inbox_id: Option<String>,
-    continuation_run_id: Option<String>,
+    continuation_run_id: Option<ruza::RunId>,
     continuation_status: Option<ruza::RunStatus>,
     inbox_status: Option<ruza::harness::ThreadInboxStatus>,
     cancel_requested: bool,
@@ -1233,7 +1233,7 @@ async fn get_background_task(
 
 async fn list_background_tasks(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
 ) -> ApiResult<Json<serde_json::Value>> {
     s.runtime.get_run(&id).await?;
     let tasks = s.runtime.list_background_tasks(Some(&id)).await?;
@@ -1545,14 +1545,14 @@ struct ThreadUpdate {
 }
 async fn get_thread(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
 ) -> ApiResult<Json<ruza::Thread>> {
     Ok(Json(s.runtime.get_thread(&id).await?))
 }
 /// Summarizes the older part of a thread now and waits for the summary.
 async fn compact_thread(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let outcome = s.runtime.compact_thread(&id).await?;
     Ok(Json(match outcome {
@@ -1568,7 +1568,7 @@ async fn compact_thread(
 }
 async fn update_thread(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
     Json(input): Json<ThreadUpdate>,
 ) -> ApiResult<Json<ruza::Thread>> {
     Ok(Json(
@@ -1589,7 +1589,7 @@ fn default_message_limit() -> u32 {
 }
 async fn messages(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
     Query(q): Query<MessageQuery>,
 ) -> ApiResult<Json<ruza::MessagePage>> {
     Ok(Json(
@@ -1605,7 +1605,7 @@ struct MemoryInput {
 }
 async fn thread_scope(
     runtime: &Runtime,
-    thread_id: String,
+    thread_id: ruza::ThreadId,
 ) -> ApiResult<ruza::memory::MemoryScope> {
     let thread = runtime.get_thread(&thread_id).await?;
     Ok(ruza::memory::MemoryScope {
@@ -1615,7 +1615,7 @@ async fn thread_scope(
 }
 async fn get_thread_memory(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let scope = thread_scope(&s.runtime, id).await?;
     Ok(Json(
@@ -1624,7 +1624,7 @@ async fn get_thread_memory(
 }
 async fn put_thread_memory(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
     Json(input): Json<MemoryInput>,
 ) -> ApiResult<Json<ruza::memory::WorkingMemory>> {
     let scope = thread_scope(&s.runtime, id).await?;
@@ -1718,7 +1718,7 @@ const MAX_RUN_BODY_BYTES: usize = 2 * ruza::MAX_AGENT_INPUT_BYTES + 64 * 1024;
 struct ThreadInboxInput {
     request_id: String,
     #[serde(default)]
-    thread_id: Option<String>,
+    thread_id: Option<ruza::ThreadId>,
     target: ruza::Target,
     input: serde_json::Value,
     #[serde(default)]
@@ -1730,7 +1730,7 @@ struct ThreadInboxInput {
 }
 async fn list_thread_inbox(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
 ) -> ApiResult<Json<serde_json::Value>> {
     Ok(Json(
         json!({"items": s.runtime.list_thread_inbox(&id).await?}),
@@ -1738,7 +1738,7 @@ async fn list_thread_inbox(
 }
 async fn enqueue_thread_inbox(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
     Json(input): Json<ThreadInboxInput>,
 ) -> ApiResult<impl IntoResponse> {
     if let Some(body_thread_id) = &input.thread_id
@@ -1762,7 +1762,7 @@ async fn enqueue_thread_inbox(
 }
 async fn cancel_thread_inbox(
     State(s): State<AppState>,
-    Path((id, inbox_id)): Path<(String, String)>,
+    Path((id, inbox_id)): Path<(ruza::ThreadId, String)>,
 ) -> ApiResult<Json<ruza::harness::ThreadInboxItem>> {
     let owned = s
         .runtime
@@ -1811,7 +1811,7 @@ struct CreateObservationInput {
     importance: u8,
     content: String,
     #[serde(default)]
-    source_run_id: Option<String>,
+    source_run_id: Option<ruza::RunId>,
     #[serde(default)]
     supersede_id: Option<String>,
 }
@@ -1898,7 +1898,7 @@ async fn prune_observations_in_scope(
 }
 async fn list_thread_observations(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
     Query(q): Query<ListObservationsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let scope = thread_scope(&s.runtime, id).await?;
@@ -1906,7 +1906,7 @@ async fn list_thread_observations(
 }
 async fn add_thread_observation(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
     Json(input): Json<CreateObservationInput>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let scope = thread_scope(&s.runtime, id).await?;
@@ -1914,7 +1914,7 @@ async fn add_thread_observation(
 }
 async fn prune_thread_observations(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
     Json(input): Json<PruneObservationsInput>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let scope = thread_scope(&s.runtime, id).await?;
@@ -2064,7 +2064,7 @@ async fn ingest_document(
 }
 async fn ingest_thread_document(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
     Json(input): Json<DocumentInput>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let scope = thread_scope(&s.runtime, id).await?;
@@ -2128,7 +2128,7 @@ async fn search_scope(
 }
 async fn search_thread(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
     Json(input): Json<SearchInput>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let scope = thread_scope(&s.runtime, id).await?;
@@ -2143,7 +2143,7 @@ async fn search_resource(
 }
 async fn delete_thread_document(
     State(s): State<AppState>,
-    Path((id, source)): Path<(String, String)>,
+    Path((id, source)): Path<(ruza::ThreadId, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let scope = thread_scope(&s.runtime, id).await?;
     Ok(Json(
@@ -2160,7 +2160,7 @@ async fn delete_resource_document(
 }
 async fn list_thread_documents(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::ThreadId>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let scope = thread_scope(&s.runtime, id).await?;
     Ok(Json(
@@ -2253,14 +2253,14 @@ async fn compare_experiments(
 }
 #[derive(Deserialize)]
 struct RunQuery {
-    thread_id: Option<String>,
+    thread_id: Option<ruza::ThreadId>,
 }
 async fn list_runs(
     State(s): State<AppState>,
     Query(q): Query<RunQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     Ok(Json(
-        json!({"runs":s.runtime.list_runs(q.thread_id.as_deref()).await?}),
+        json!({"runs":s.runtime.list_runs(q.thread_id.as_ref()).await?}),
     ))
 }
 async fn start(
@@ -2280,25 +2280,28 @@ struct StartRunInput {
     run: StartRun,
     budget: Option<ruza::BudgetSpec>,
 }
-async fn get_run(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<ruza::Run>> {
+async fn get_run(
+    State(s): State<AppState>,
+    Path(id): Path<ruza::RunId>,
+) -> ApiResult<Json<ruza::Run>> {
     Ok(Json(s.runtime.get_run(&id).await?))
 }
 async fn run_usage(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
 ) -> ApiResult<Json<ruza::RunUsage>> {
     Ok(Json(s.runtime.get_run_usage(&id).await?))
 }
 async fn trace(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
 ) -> ApiResult<Json<ruza::observability::TraceProjection>> {
     Ok(Json(s.runtime.trace(&id).await?))
 }
 #[cfg(feature = "otel")]
 async fn export_trace(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let trace = s.runtime.trace(&id).await?;
     let endpoint = s
@@ -2322,7 +2325,7 @@ struct WaitQuery {
 }
 async fn list_waits(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
     Query(query): Query<WaitQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     Ok(Json(
@@ -2331,7 +2334,7 @@ async fn list_waits(
 }
 #[derive(Deserialize)]
 struct SuspendedQuery {
-    thread_id: Option<String>,
+    thread_id: Option<ruza::ThreadId>,
     resource_id: Option<String>,
 }
 async fn list_suspended_runs(
@@ -2339,12 +2342,12 @@ async fn list_suspended_runs(
     Query(query): Query<SuspendedQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     Ok(Json(
-        json!({"runs":s.runtime.list_suspended_runs(query.thread_id.as_deref(), query.resource_id.as_deref()).await?}),
+        json!({"runs":s.runtime.list_suspended_runs(query.thread_id.as_ref(), query.resource_id.as_deref()).await?}),
     ))
 }
 async fn resume_run(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
     Json(input): Json<ruza::ResumeRequest>,
 ) -> ApiResult<Json<ruza::Run>> {
     Ok(Json(s.runtime.resume(&id, input).await?))
@@ -2352,7 +2355,7 @@ async fn resume_run(
 /// A new admission returns 202; an idempotent replay of the same original with the same `signal_id` returns 200.
 async fn submit_signal(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
     Json(input): Json<ruza::harness::signal::SignalRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let ack = s.runtime.ruza_submit_signal(&id, input).await?;
@@ -2365,23 +2368,23 @@ async fn submit_signal(
 }
 async fn list_signals(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
 ) -> ApiResult<Json<serde_json::Value>> {
     Ok(Json(json!({"signals": s.runtime.ruza_signals(&id).await?})))
 }
 #[derive(Deserialize)]
 struct CodeModeCallsQuery {
-    outer_call_id: Option<String>,
+    outer_call_id: Option<ruza::CallId>,
 }
 
 async fn list_code_mode_calls(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
     Query(query): Query<CodeModeCallsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let calls = s
         .runtime
-        .list_code_mode_calls(&id, query.outer_call_id.as_deref())
+        .list_code_mode_calls(&id, query.outer_call_id.as_ref())
         .await?;
     let calls: Vec<_> = calls.into_iter().map(code_mode_call_json).collect();
     Ok(Json(json!({"calls": calls})))
@@ -2405,7 +2408,7 @@ fn code_mode_call_json(call: ruza::code_mode::CodeModeCallRecord) -> serde_json:
 
 async fn list_nodes(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
 ) -> ApiResult<Json<serde_json::Value>> {
     Ok(Json(json!({"nodes": s.runtime.nodes(&id).await?})))
 }
@@ -2424,7 +2427,7 @@ fn default_children_limit() -> u32 {
 
 async fn list_children(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
     Query(q): Query<ChildrenQuery>,
 ) -> ApiResult<Json<ruza::delegation::ChildInvocationPage>> {
     if !(1..=100).contains(&q.limit) {
@@ -2451,14 +2454,14 @@ async fn owned_child(
 
 async fn get_child(
     State(s): State<AppState>,
-    Path((id, child_id)): Path<(String, String)>,
+    Path((id, child_id)): Path<(ruza::RunId, String)>,
 ) -> ApiResult<Json<ruza::delegation::ChildInvocation>> {
     Ok(Json(owned_child(&s.runtime, &id, &child_id).await?))
 }
 
 async fn cancel_child(
     State(s): State<AppState>,
-    Path((id, child_id)): Path<(String, String)>,
+    Path((id, child_id)): Path<(ruza::RunId, String)>,
 ) -> ApiResult<Json<ruza::delegation::ChildInvocation>> {
     owned_child(&s.runtime, &id, &child_id).await?;
     Ok(Json(s.runtime.cancel_child(&child_id).await?))
@@ -2474,7 +2477,7 @@ struct ChildApprovalInput {
 
 async fn decide_child_approval(
     State(s): State<AppState>,
-    Path((id, child_id, approval_id)): Path<(String, String, String)>,
+    Path((id, child_id, approval_id)): Path<(ruza::RunId, String, String)>,
     input: Result<Json<ChildApprovalInput>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<ruza::delegation::ChildInvocation>> {
     owned_child(&s.runtime, &id, &child_id).await?;
@@ -2496,13 +2499,13 @@ async fn decide_child_approval(
 #[serde(deny_unknown_fields)]
 struct ChildResolveInput {
     command_id: String,
-    call_id: String,
+    call_id: ruza::CallId,
     resolution: Resolution,
 }
 
 async fn resolve_child(
     State(s): State<AppState>,
-    Path((id, child_id)): Path<(String, String)>,
+    Path((id, child_id)): Path<(ruza::RunId, String)>,
     input: Result<Json<ChildResolveInput>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<ruza::delegation::ChildInvocation>> {
     owned_child(&s.runtime, &id, &child_id).await?;
@@ -2520,7 +2523,7 @@ struct ApprovalQuery {
 }
 async fn list_approvals(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
     Query(q): Query<ApprovalQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     Ok(Json(
@@ -2539,7 +2542,7 @@ fn default_limit() -> u32 {
 }
 async fn events(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
     Query(q): Query<EventQuery>,
 ) -> ApiResult<Json<ruza::EventPage>> {
     if !(1..=1000).contains(&q.limit) {
@@ -2555,7 +2558,7 @@ struct WsQuery {
 }
 #[derive(Deserialize)]
 struct TicketInput {
-    run_id: String,
+    run_id: ruza::RunId,
 }
 async fn issue_ticket(
     State(s): State<AppState>,
@@ -2573,7 +2576,7 @@ async fn issue_ticket(
 }
 async fn events_ws(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
     Query(q): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
@@ -2598,7 +2601,7 @@ async fn events_ws(
         stream_events(socket, s, id, q.after).await;
     }))
 }
-async fn stream_events(mut socket: WebSocket, state: AppState, id: String, mut cursor: u64) {
+async fn stream_events(mut socket: WebSocket, state: AppState, id: ruza::RunId, mut cursor: u64) {
     let runtime = &state.runtime;
     let shutdown = &state.shutdown;
     // Subscribe to this run only: commits from other runs no longer wake this connection or trigger queries.
@@ -2636,13 +2639,13 @@ struct DeclineInput {
 }
 async fn approve_tool_call(
     State(s): State<AppState>,
-    Path((id, call_id)): Path<(String, String)>,
+    Path((id, call_id)): Path<(ruza::RunId, ruza::CallId)>,
 ) -> ApiResult<Json<ruza::Approval>> {
     Ok(Json(s.runtime.approve_tool_call(&id, &call_id).await?))
 }
 async fn decline_tool_call(
     State(s): State<AppState>,
-    Path((id, call_id)): Path<(String, String)>,
+    Path((id, call_id)): Path<(ruza::RunId, ruza::CallId)>,
     Json(input): Json<DeclineInput>,
 ) -> ApiResult<Json<ruza::Approval>> {
     Ok(Json(
@@ -2723,7 +2726,7 @@ fn parse_score_run_scorers(body: serde_json::Value) -> Result<Vec<ruza::eval::Sc
 }
 async fn list_run_scores(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let scores: Vec<serde_json::Value> = s
         .runtime
@@ -2736,7 +2739,7 @@ async fn list_run_scores(
 }
 async fn score_run(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<impl IntoResponse> {
     let scorers = parse_score_run_scorers(body)?;
@@ -2755,7 +2758,7 @@ struct ScoreInput {
 }
 async fn score_exact(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    Path(id): Path<ruza::RunId>,
     Json(input): Json<ScoreInput>,
 ) -> ApiResult<Json<ruza::Score>> {
     Ok(Json(
@@ -2764,12 +2767,15 @@ async fn score_exact(
             .await?,
     ))
 }
-async fn cancel(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<ruza::Run>> {
+async fn cancel(
+    State(s): State<AppState>,
+    Path(id): Path<ruza::RunId>,
+) -> ApiResult<Json<ruza::Run>> {
     Ok(Json(s.runtime.cancel(&id).await?))
 }
 async fn resolve(
     State(s): State<AppState>,
-    Path((id, call_id)): Path<(String, String)>,
+    Path((id, call_id)): Path<(ruza::RunId, ruza::CallId)>,
     Json(input): Json<Resolution>,
 ) -> ApiResult<Json<ruza::Run>> {
     Ok(Json(s.runtime.resolve(&id, &call_id, input).await?))
@@ -2886,10 +2892,10 @@ mod tests {
         let mut tickets = TicketStore::default();
         let now = Instant::now();
         let wrong_run = tickets.issue("first".into(), now).unwrap();
-        assert!(!tickets.consume(&wrong_run, "second", now));
-        assert!(!tickets.consume(&wrong_run, "first", now));
+        assert!(!tickets.consume(&wrong_run, &"second".into(), now));
+        assert!(!tickets.consume(&wrong_run, &"first".into(), now));
         let expired = tickets.issue("first".into(), now).unwrap();
-        assert!(!tickets.consume(&expired, "first", now + TICKET_TTL));
+        assert!(!tickets.consume(&expired, &"first".into(), now + TICKET_TTL));
         for _ in 0..MAX_TICKETS {
             tickets.issue("first".into(), now).unwrap();
         }

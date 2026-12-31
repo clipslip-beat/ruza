@@ -193,9 +193,11 @@ async fn check_remote_result(tripwire: bool) {
     .await
     .unwrap();
     let carrier = task["task"]["run_id"].as_str().unwrap();
-    let remote_run = task["remote_child"]["run_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("missing remote identity: {task}"));
+    let remote_run = &ruza::RunId::from(
+        task["remote_child"]["run_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing remote identity: {task}")),
+    );
     assert_ne!(carrier, remote_run);
     let remote_status = if tripwire { "tripwire" } else { "success" };
     let local_status = if tripwire { "failed" } else { "success" };

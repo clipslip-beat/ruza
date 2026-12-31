@@ -332,7 +332,7 @@ fn write_registry(
     registry
 }
 
-async fn stable(runtime: &ruza::Runtime, id: &str) -> ruza::Run {
+async fn stable(runtime: &ruza::Runtime, id: &ruza::RunId) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

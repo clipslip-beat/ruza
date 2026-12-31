@@ -85,12 +85,12 @@ async fn invalid_thread_edits_leave_metadata_unchanged() {
         Err(Error::Invalid(_))
     ));
     assert!(matches!(
-        runtime.get_thread("missing").await,
+        runtime.get_thread(&"missing".into()).await,
         Err(Error::NotFound(_))
     ));
     assert!(matches!(
         runtime
-            .update_thread("missing", Some("标题".into()), None)
+            .update_thread(&"missing".into(), Some("标题".into()), None)
             .await,
         Err(Error::NotFound(_))
     ));
@@ -126,7 +126,7 @@ fn registry() -> Registry {
     registry
 }
 
-async fn until(runtime: &Runtime, id: &str, wanted: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, wanted: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

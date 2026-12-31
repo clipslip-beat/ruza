@@ -87,7 +87,7 @@ fn registry(
     registry
 }
 
-async fn wait_for(runtime: &Runtime, id: &str, status: RunStatus) -> ruza::Run {
+async fn wait_for(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

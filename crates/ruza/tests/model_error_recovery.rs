@@ -77,7 +77,7 @@ fn worker() {
             .await
             .unwrap();
         if recover {
-            let id = fs::read_to_string(dir.join("run-id")).unwrap();
+            let id = ruza::RunId::from(fs::read_to_string(dir.join("run-id")).unwrap());
             let run = runtime.get_run(&id).await.unwrap();
             if std::env::var("MODEL_ERROR_CANCEL").is_ok() {
                 let canceled = runtime.cancel(&id).await.unwrap();
@@ -118,7 +118,7 @@ fn worker() {
                 .start(StartRun::new("request", thread.id, target, json!("go")))
                 .await
                 .unwrap();
-            fs::write(dir.join("run-id"), run.id).unwrap();
+            fs::write(dir.join("run-id"), run.id.as_str()).unwrap();
             std::future::pending::<()>().await;
         }
     });

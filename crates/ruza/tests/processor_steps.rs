@@ -183,7 +183,7 @@ fn registry(replay: Replay, calls: Calls, nested: bool) -> Registry {
     registry
 }
 
-async fn until(runtime: &Runtime, id: &str, status: RunStatus) {
+async fn until(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

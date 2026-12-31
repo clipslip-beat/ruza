@@ -576,7 +576,7 @@ pub async fn run(args: ServeArgs) -> Result<(), BoxError> {
 struct WebhookConfig {
     name: String,
     token_env: String,
-    thread_id: String,
+    thread_id: ruza::ThreadId,
     target: WebhookTarget,
 }
 

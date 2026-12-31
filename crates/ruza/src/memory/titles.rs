@@ -126,7 +126,7 @@ fn clean_title(raw: &str, max: usize) -> Option<String> {
 struct Job {
     kind: String,
     config: ThreadTitleConfig,
-    thread_id: String,
+    thread_id: crate::ThreadId,
     input: String,
 }
 
@@ -163,7 +163,12 @@ pub(crate) async fn enqueue_in_tx(
     }
     let input: String = input.chars().take(MAX_INPUT_CHARS).collect();
     let key = format!("title:{}", run.thread_id);
-    insert_job_thread(db, &format!("{JOB_THREAD_PREFIX}{key}"), "Thread title").await?;
+    insert_job_thread(
+        db,
+        &format!("{JOB_THREAD_PREFIX}{key}").into(),
+        "Thread title",
+    )
+    .await?;
     let now = crate::runtime::now();
     let job = Job {
         kind: JOB_KIND.into(),
@@ -183,7 +188,10 @@ pub(crate) async fn enqueue_in_tx(
     Ok(())
 }
 
-async fn first_user_message(db: &mut SqliteConnection, thread_id: &str) -> Result<Option<String>> {
+async fn first_user_message(
+    db: &mut SqliteConnection,
+    thread_id: &crate::ThreadId,
+) -> Result<Option<String>> {
     let row: Option<String> = sqlx::query_scalar(
         "SELECT data FROM messages WHERE thread_id=? AND json_extract(data,'$.role')='user' ORDER BY rowid LIMIT 1",
     )
@@ -251,7 +259,7 @@ async fn drive(runtime: &Runtime, key: &str, data: &str) -> Result<()> {
     let Some(run) = run_job_agent(
         runtime,
         key,
-        format!("{JOB_THREAD_PREFIX}{key}"),
+        format!("{JOB_THREAD_PREFIX}{key}").into(),
         AGENT_ID,
         job.config.version(),
         job.input.clone(),

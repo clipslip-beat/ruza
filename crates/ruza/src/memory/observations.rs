@@ -199,7 +199,7 @@ pub struct Observation {
     pub importance: u8,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_run_id: Option<String>,
+    pub source_run_id: Option<crate::RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
     pub created_at: String,
@@ -215,7 +215,7 @@ pub struct NewObservation {
     pub importance: u8,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_run_id: Option<String>,
+    pub source_run_id: Option<crate::RunId>,
 }
 
 impl NewObservation {
@@ -238,7 +238,7 @@ impl NewObservation {
         self
     }
 
-    pub fn with_source_run_id(mut self, run_id: impl Into<String>) -> Self {
+    pub fn with_source_run_id(mut self, run_id: impl Into<crate::RunId>) -> Self {
         self.source_run_id = Some(run_id.into());
         self
     }

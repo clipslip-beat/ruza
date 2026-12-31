@@ -135,7 +135,7 @@ impl LiveScoringConfig {
 }
 
 /// Deterministically maps `SHA-256("ruza:live-score:<run_id>")[..8]` into `[0.0, 1.0)` against `sample_rate`.
-pub fn should_sample_run(run_id: &str, sample_rate: f64) -> bool {
+pub fn should_sample_run(run_id: &crate::RunId, sample_rate: f64) -> bool {
     if !sample_rate.is_finite() || sample_rate <= 0.0 {
         return false;
     }
@@ -195,7 +195,7 @@ impl LiveScoreStatus {
 /// Public projection of an online run scoring job.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LiveScoreRecord {
-    pub run_id: String,
+    pub run_id: crate::RunId,
     pub scorer_id: String,
     pub scorer_version: String,
     pub status: LiveScoreStatus,
@@ -206,7 +206,7 @@ pub struct LiveScoreRecord {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
-    pub judge_run_id: Option<String>,
+    pub judge_run_id: Option<crate::RunId>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -219,7 +219,7 @@ fn default_live_score_limit() -> usize {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LiveScoreFilter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
+    pub run_id: Option<crate::RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<LiveScoreStatus>,
     #[serde(default = "default_live_score_limit")]
@@ -254,8 +254,8 @@ struct StoredLiveScoreJob {
 #[derive(Default)]
 struct LiveCoordinatorInner {
     watcher_started: bool,
-    scheduled_runs: HashSet<String>,
-    dirty_runs: HashSet<String>,
+    scheduled_runs: HashSet<crate::RunId>,
+    dirty_runs: HashSet<crate::RunId>,
 }
 
 #[derive(Default)]
@@ -345,7 +345,10 @@ fn is_excluded_resource(resource_id: &str) -> bool {
         || resource_id.starts_with("preview:")
 }
 
-async fn is_excluded_thread_in_tx(db: &mut SqliteConnection, thread_id: &str) -> Result<bool> {
+async fn is_excluded_thread_in_tx(
+    db: &mut SqliteConnection,
+    thread_id: &crate::ThreadId,
+) -> Result<bool> {
     let row = sqlx::query("SELECT data FROM threads WHERE id=?")
         .bind(thread_id)
         .fetch_optional(&mut *db)
@@ -365,7 +368,7 @@ async fn is_excluded_thread_in_tx(db: &mut SqliteConnection, thread_id: &str) ->
 
 async fn insert_live_jobs_in_tx(
     db: &mut SqliteConnection,
-    run_id: &str,
+    run_id: &crate::RunId,
     scorers: &[Scorer],
     enforce_version_binding: bool,
 ) -> Result<()> {
@@ -387,7 +390,7 @@ async fn insert_live_jobs_in_tx(
             }
         }
         let is_judge = matches!(scorer.kind, ScorerKind::Judge { .. });
-        let judge_thread_id = is_judge.then(|| typed_id(IdKind::Thread));
+        let judge_thread_id = is_judge.then(|| crate::ThreadId::from(typed_id(IdKind::Thread)));
         let judge_request_id =
             is_judge.then(|| format!("live-judge:{run_id}:{}:{}", scorer.id, scorer.version));
         let stored = StoredLiveScoreJob {
@@ -482,7 +485,7 @@ pub(crate) async fn enqueue_for_completed_run_in_tx(
 fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<LiveScoreRecord> {
     let status = LiveScoreStatus::parse(row.get("status"))?;
     let stored: StoredLiveScoreJob = decode(row.get("data"))?;
-    let judge_run_id: Option<String> = row.get("judge_run_id");
+    let judge_run_id: Option<crate::RunId> = row.get("judge_run_id");
     let mut score = stored.score;
     if let Some(eval_score) = &mut score
         && eval_score.judge_run_id.is_none()
@@ -506,7 +509,7 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<LiveScoreRecord> {
 /// Resumes unfinished `queued`/`running` live score jobs on startup and starts the background watcher.
 pub(crate) async fn recover_live_scores(runtime: &Runtime) -> Result<()> {
     ensure_watcher_started(runtime)?;
-    let run_ids: Vec<String> = sqlx::query_scalar(
+    let run_ids: Vec<crate::RunId> = sqlx::query_scalar(
         "SELECT DISTINCT run_id FROM live_score_jobs WHERE status IN ('queued','running') ORDER BY created_at ASC, rowid ASC",
     )
     .fetch_all(&runtime.inner.pool)
@@ -541,7 +544,7 @@ fn ensure_watcher_started(runtime: &Runtime) -> Result<()> {
             if weak.strong_count() == 0 || shutdown.is_cancelled() {
                 break;
             }
-            let pending_runs: Vec<String> = match pool.acquire().await {
+            let pending_runs: Vec<crate::RunId> = match pool.acquire().await {
                 Ok(mut db) => sqlx::query_scalar(
                     "SELECT DISTINCT run_id FROM live_score_jobs WHERE status IN ('queued','running') ORDER BY created_at ASC LIMIT ?",
                 )
@@ -599,7 +602,7 @@ fn ensure_watcher_started(runtime: &Runtime) -> Result<()> {
     Ok(())
 }
 
-fn schedule_live_run(runtime: &Runtime, run_id: String) -> Result<()> {
+fn schedule_live_run(runtime: &Runtime, run_id: crate::RunId) -> Result<()> {
     if runtime.inner.shutdown.is_cancelled() {
         return Err(Error::ShuttingDown);
     }
@@ -659,13 +662,13 @@ struct ClaimedJob {
     scorer_id: String,
     scorer_version: String,
     judge_thread_id: Option<String>,
-    judge_run_id: Option<String>,
+    judge_run_id: Option<crate::RunId>,
     stored: StoredLiveScoreJob,
 }
 
 async fn job_is_running(
     runtime: &Runtime,
-    run_id: &str,
+    run_id: &crate::RunId,
     scorer_id: &str,
     scorer_version: &str,
 ) -> Result<bool> {
@@ -680,7 +683,7 @@ async fn job_is_running(
     Ok(status.as_deref() == Some("running"))
 }
 
-async fn drive_live_scores_for_run(runtime: &Runtime, run_id: &str) -> Result<()> {
+async fn drive_live_scores_for_run(runtime: &Runtime, run_id: &crate::RunId) -> Result<()> {
     if runtime.inner.shutdown.is_cancelled() {
         return Ok(());
     }
@@ -712,7 +715,7 @@ async fn drive_live_scores_for_run(runtime: &Runtime, run_id: &str) -> Result<()
                     run_id,
                     &job.scorer_id,
                     &job.scorer_version,
-                    job.judge_run_id.as_deref(),
+                    job.judge_run_id.as_ref(),
                     Err(err),
                 )
                 .await?;
@@ -808,7 +811,7 @@ async fn drive_live_scores_for_run(runtime: &Runtime, run_id: &str) -> Result<()
             run_id,
             &job.scorer_id,
             &job.scorer_version,
-            observed_judge_run_id.as_deref(),
+            observed_judge_run_id.as_ref(),
             outcome,
         )
         .await?;
@@ -818,7 +821,7 @@ async fn drive_live_scores_for_run(runtime: &Runtime, run_id: &str) -> Result<()
 
 async fn claim_live_job(
     runtime: &Runtime,
-    run_id: &str,
+    run_id: &crate::RunId,
     scorer_id: &str,
     scorer_version: &str,
 ) -> Result<Option<ClaimedJob>> {
@@ -870,7 +873,7 @@ async fn claim_live_job(
 
 async fn run_live_pipeline(
     runtime: &Runtime,
-    run_id: &str,
+    run_id: &crate::RunId,
     job: &ClaimedJob,
     sample: ScorerInput,
 ) -> Result<CustomOutcome> {
@@ -930,14 +933,14 @@ async fn run_live_pipeline(
 enum LiveJudgeStep {
     Completed {
         value: Value,
-        judge_run_id: String,
+        judge_run_id: crate::RunId,
     },
     Failed {
         error: Error,
-        judge_run_id: Option<String>,
+        judge_run_id: Option<crate::RunId>,
     },
     OutcomeUnknown {
-        judge_run_id: String,
+        judge_run_id: crate::RunId,
     },
     Interrupted,
 }
@@ -1080,10 +1083,10 @@ async fn execute_live_judge(
 
 async fn commit_unknown_job(
     runtime: &Runtime,
-    run_id: &str,
+    run_id: &crate::RunId,
     scorer_id: &str,
     scorer_version: &str,
-    judge_run_id: &str,
+    judge_run_id: &crate::RunId,
 ) -> Result<()> {
     let _guard = runtime.inner.gate.lock().await;
     if runtime.inner.shutdown.is_cancelled() {
@@ -1108,10 +1111,10 @@ async fn commit_unknown_job(
 
 async fn commit_terminal_job(
     runtime: &Runtime,
-    run_id: &str,
+    run_id: &crate::RunId,
     scorer_id: &str,
     scorer_version: &str,
-    judge_run_id: Option<&str>,
+    judge_run_id: Option<&crate::RunId>,
     outcome: Result<ScorerOutcome>,
 ) -> Result<()> {
     let _guard = runtime.inner.gate.lock().await;
@@ -1147,7 +1150,7 @@ async fn commit_terminal_job(
                 scorer_version: scorer_version.to_owned(),
                 value,
                 reason,
-                judge_run_id: judge_run_id.map(str::to_owned),
+                judge_run_id: judge_run_id.cloned(),
             };
             stored.score = Some(eval_score.clone());
             stored.not_scorable_reason = None;
@@ -1213,7 +1216,7 @@ impl Runtime {
     /// Enqueues online scoring jobs for a completed successful run in a single write transaction and schedules background execution.
     pub async fn score_run_async(
         &self,
-        run_id: &str,
+        run_id: &crate::RunId,
         scorers: Vec<Scorer>,
     ) -> Result<Vec<LiveScoreRecord>> {
         if scorers.is_empty() {
@@ -1277,7 +1280,7 @@ impl Runtime {
     }
 
     /// Lists all live score records associated with a run in creation order.
-    pub async fn run_scores(&self, run_id: &str) -> Result<Vec<LiveScoreRecord>> {
+    pub async fn run_scores(&self, run_id: &crate::RunId) -> Result<Vec<LiveScoreRecord>> {
         self.get_run(run_id).await?;
         let rows = sqlx::query(
             "SELECT run_id,scorer_id,scorer_version,status,judge_thread_id,judge_run_id,data,created_at,updated_at FROM live_score_jobs WHERE run_id=? ORDER BY created_at ASC, rowid ASC",
@@ -1308,9 +1311,9 @@ impl Runtime {
     }
 
     /// Cooperatively cancels queued or running live score jobs for a run without altering already settled scores.
-    pub async fn cancel_live_scores(&self, run_id: &str) -> Result<Vec<LiveScoreRecord>> {
+    pub async fn cancel_live_scores(&self, run_id: &crate::RunId) -> Result<Vec<LiveScoreRecord>> {
         self.get_run(run_id).await?;
-        let judge_ids: Vec<(String, String, Option<String>)> = {
+        let judge_ids: Vec<(String, String, Option<crate::RunId>)> = {
             let mut tx = self.write_tx().await?;
             let rows = sqlx::query(
                 "SELECT scorer_id,scorer_version,judge_run_id FROM live_score_jobs WHERE run_id=? AND status IN ('queued','running')",
@@ -1322,7 +1325,7 @@ impl Runtime {
             for row in rows {
                 let s_id: String = row.get(0);
                 let s_ver: String = row.get(1);
-                let j_run: Option<String> = row.get(2);
+                let j_run: Option<crate::RunId> = row.get(2);
                 if j_run.is_none() {
                     sqlx::query(
                         "UPDATE live_score_jobs SET status='canceled',updated_at=? WHERE run_id=? AND scorer_id=? AND scorer_version=? AND status IN ('queued','running')",
@@ -1383,7 +1386,7 @@ mod tests {
     #[test]
     fn deterministic_sampling_respects_boundaries_and_monotonicity() {
         for i in 0..50 {
-            let id = format!("run_{i}");
+            let id = crate::RunId::from(format!("run_{i}"));
             assert!(!should_sample_run(&id, 0.0));
             assert!(!should_sample_run(&id, -0.5));
             assert!(!should_sample_run(&id, f64::NAN));

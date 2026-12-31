@@ -89,7 +89,7 @@ async fn start(runtime: &Runtime) -> ruza::Run {
         .unwrap()
 }
 
-async fn boundary(runtime: &Runtime, id: &str) -> ruza::Run {
+async fn boundary(runtime: &Runtime, id: &ruza::RunId) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

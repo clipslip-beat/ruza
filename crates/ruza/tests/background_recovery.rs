@@ -136,10 +136,10 @@ fn background_worker() {
                 ))
                 .await
                 .unwrap();
-            fs::write(dir.join("parent-id"), run.id).unwrap();
+            fs::write(dir.join("parent-id"), run.id.as_str()).unwrap();
             std::future::pending::<()>().await;
         }
-        let parent_id = fs::read_to_string(dir.join("parent-id")).unwrap();
+        let parent_id = ruza::RunId::from(fs::read_to_string(dir.join("parent-id")).unwrap());
         let parent = runtime.get_run(&parent_id).await.unwrap();
         if let Ok(mode) = fs::read_to_string(dir.join("mode")) {
             let runs = runtime.list_runs(None).await.unwrap();

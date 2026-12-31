@@ -247,7 +247,7 @@ async fn entered(signal: &Notify) {
         .unwrap();
 }
 
-async fn until_status(runtime: &Runtime, id: &str, expected: RunStatus) -> ruza::Run {
+async fn until_status(runtime: &Runtime, id: &ruza::RunId, expected: RunStatus) -> ruza::Run {
     tokio::time::timeout(DEADLINE, async {
         let mut watch = runtime.watch_run(id);
         loop {
@@ -272,7 +272,7 @@ async fn until_status(runtime: &Runtime, id: &str, expected: RunStatus) -> ruza:
     .unwrap()
 }
 
-async fn with_receipt(parent: &Runtime, run_id: &str) -> ChildInvocation {
+async fn with_receipt(parent: &Runtime, run_id: &ruza::RunId) -> ChildInvocation {
     tokio::time::timeout(DEADLINE, async {
         let mut watch = parent.watch_run(run_id);
         loop {

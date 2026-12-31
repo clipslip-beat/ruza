@@ -89,7 +89,7 @@ pub(crate) struct StateAccess {
 
 pub(crate) async fn state_access_for_context(
     db: &mut sqlx::SqliteConnection,
-    run_id: &str,
+    run_id: &crate::RunId,
     scope: Option<&(String, WorkflowStateDefinition)>,
 ) -> Result<Option<StateAccess>> {
     let Some((scope_key, definition)) = scope else {
@@ -126,7 +126,7 @@ impl StateAccess {
     pub(crate) async fn commit(
         &self,
         db: &mut sqlx::SqliteConnection,
-        run_id: &str,
+        run_id: &crate::RunId,
     ) -> Result<bool> {
         let pending = self
             .pending

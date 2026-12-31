@@ -120,7 +120,7 @@ async fn open(path: &Path, registry: Registry) -> Runtime {
     Runtime::open(path.join("db"), registry).await.unwrap()
 }
 
-async fn settled(runtime: &Runtime, id: &str) -> ruza::Run {
+async fn settled(runtime: &Runtime, id: &ruza::RunId) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -221,7 +221,7 @@ async fn tokens_and_cost_are_summed_and_survive_a_restart() {
     let reopened = open(dir.path(), agent()).await;
     assert_eq!(reopened.get_run_usage(&run.id).await.unwrap(), usage);
     assert!(matches!(
-        reopened.get_run_usage("missing").await,
+        reopened.get_run_usage(&"missing".into()).await,
         Err(Error::NotFound(_))
     ));
 

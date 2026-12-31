@@ -81,7 +81,7 @@ async fn start(runtime: &Runtime) -> Run {
         .unwrap()
 }
 
-async fn until(runtime: &Runtime, id: &str, ready: impl Fn(&Run) -> bool) -> Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, ready: impl Fn(&Run) -> bool) -> Run {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -95,14 +95,14 @@ async fn until(runtime: &Runtime, id: &str, ready: impl Fn(&Run) -> bool) -> Run
     .expect("write program did not reach its expected boundary")
 }
 
-async fn settled(runtime: &Runtime, id: &str) -> Run {
+async fn settled(runtime: &Runtime, id: &ruza::RunId) -> Run {
     until(runtime, id, |run| {
         !matches!(run.status, RunStatus::Waiting | RunStatus::Running)
     })
     .await
 }
 
-async fn attempts(runtime: &Runtime, id: &str) -> u64 {
+async fn attempts(runtime: &Runtime, id: &ruza::RunId) -> u64 {
     runtime
         .get_budget_usage(id)
         .await

@@ -70,7 +70,10 @@ pub(crate) async fn child(db: &mut SqliteConnection, id: &str) -> Result<ChildIn
 
 pub(crate) fn decode_child_row(row: &sqlx::sqlite::SqliteRow) -> Result<ChildInvocation> {
     let value: ChildInvocation = decode(row.get(0))?;
-    let indexed_origin = match (row.get::<&str, _>(3), row.get::<Option<String>, _>(4)) {
+    let indexed_origin = match (
+        row.get::<&str, _>(3),
+        row.get::<Option<crate::CallId>, _>(4),
+    ) {
         ("workflow", None) => ChildOrigin::WorkflowNode,
         ("agent_tool", Some(call_id)) => ChildOrigin::AgentTool { call_id },
         _ => return Err(Error::Conflict("invalid child call source index".into())),

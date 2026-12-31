@@ -42,7 +42,7 @@ fn registry(dir: &Path) -> Registry {
         .unwrap();
     registry
 }
-async fn until(runtime: &Runtime, id: &str, status: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) -> ruza::Run {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let run = runtime.get_run(id).await.unwrap();
@@ -96,7 +96,7 @@ fn wait_harness() {
             return;
         }
         let ids: Value = serde_json::from_slice(&fs::read(dir.join("ids.json")).unwrap()).unwrap();
-        let run_id = ids["run"].as_str().unwrap();
+        let run_id = &ruza::RunId::from(ids["run"].as_str().unwrap());
         let wait_id = ids["wait"].as_str().unwrap();
         assert_eq!(runtime.waits(run_id, true).await.unwrap()[0].id, wait_id);
         assert!(matches!(
@@ -424,14 +424,16 @@ async fn unknown_allows_wait_consumption_but_stop_cancels_it() {
                 assert!(runtime.waits(&run.id, true).await.unwrap().is_empty());
             }
             let events = runtime.events(&run.id, 0, 100).await.unwrap();
-            let call_id = events
-                .events
-                .iter()
-                .find(|event| event.event_type == "ruza-tool-outcome-unknown")
-                .unwrap()
-                .payload["tool_call_id"]
-                .as_str()
-                .unwrap();
+            let call_id = &ruza::CallId::from(
+                events
+                    .events
+                    .iter()
+                    .find(|event| event.event_type == "ruza-tool-outcome-unknown")
+                    .unwrap()
+                    .payload["tool_call_id"]
+                    .as_str()
+                    .unwrap(),
+            );
             runtime
                 .resolve(
                     &run.id,
@@ -750,9 +752,9 @@ fn mixed_wait_harness() {
         }
         let ids: Value =
             serde_json::from_slice(&fs::read(dir.join("mixed-ids.json")).unwrap()).unwrap();
-        let run_id = ids["run"].as_str().unwrap();
+        let run_id = &ruza::RunId::from(ids["run"].as_str().unwrap());
         let wait_id = ids["wait"].as_str().unwrap();
-        let approval_id = ids["approval"].as_str().unwrap();
+        let approval_id = &ruza::CallId::from(ids["approval"].as_str().unwrap());
         if action == "resume" {
             runtime
                 .resume(
@@ -937,8 +939,8 @@ fn signal_cold_harness() {
         }
         let ids: Value =
             serde_json::from_slice(&fs::read(dir.join("signal-ids.json")).unwrap()).unwrap();
-        let run = ids["run"].as_str().unwrap();
-        let approval = ids["approval"].as_str().unwrap();
+        let run = &ruza::RunId::from(ids["run"].as_str().unwrap());
+        let approval = &ruza::CallId::from(ids["approval"].as_str().unwrap());
         runtime.approve_tool_call(run, approval).await.unwrap();
         assert_eq!(
             until(&runtime, run, RunStatus::Success)
@@ -1092,11 +1094,11 @@ fn timer_cold_harness() {
                 .await
                 .unwrap();
             until(&runtime, &run.id, RunStatus::Waiting).await;
-            fs::write(dir.join("timer-run"), run.id).unwrap();
+            fs::write(dir.join("timer-run"), run.id.as_str()).unwrap();
             runtime.shutdown(Duration::from_secs(2)).await.unwrap();
             return;
         }
-        let run_id = fs::read_to_string(dir.join("timer-run")).unwrap();
+        let run_id = ruza::RunId::from(fs::read_to_string(dir.join("timer-run")).unwrap());
         until(&runtime, &run_id, RunStatus::Success).await;
         let waits = runtime.waits(&run_id, false).await.unwrap();
         assert_eq!(waits.len(), 1);
@@ -1234,14 +1236,16 @@ async fn signal_on_unknown_is_ready_but_does_not_dispatch() {
         );
         assert!(!dir.path().join("signal-effect").exists());
         let events = runtime.events(&run.id, 0, 100).await.unwrap();
-        let call = events
-            .events
-            .iter()
-            .find(|event| event.event_type == "ruza-tool-outcome-unknown")
-            .unwrap()
-            .payload["tool_call_id"]
-            .as_str()
-            .unwrap();
+        let call = &ruza::CallId::from(
+            events
+                .events
+                .iter()
+                .find(|event| event.event_type == "ruza-tool-outcome-unknown")
+                .unwrap()
+                .payload["tool_call_id"]
+                .as_str()
+                .unwrap(),
+        );
         runtime
             .resolve(
                 &run.id,
@@ -1544,11 +1548,11 @@ fn signal_commit_harness() {
                 .await
                 .unwrap();
             until(&runtime, &run.id, RunStatus::Suspended).await;
-            fs::write(dir.join("signal-run"), &run.id).unwrap();
+            fs::write(dir.join("signal-run"), run.id.as_str()).unwrap();
             runtime.shutdown(Duration::from_secs(2)).await.unwrap();
             return;
         }
-        let run_id = fs::read_to_string(dir.join("signal-run")).unwrap();
+        let run_id = ruza::RunId::from(fs::read_to_string(dir.join("signal-run")).unwrap());
         if action == "signal" {
             runtime
                 .ruza_signal(&run_id, "one", "ready", json!("answer"))

@@ -48,7 +48,7 @@ fn registry(dir: &Path, base: &str) -> Registry {
     registry
 }
 
-async fn settled(runtime: &Runtime, id: &str) -> ruza::Run {
+async fn settled(runtime: &Runtime, id: &ruza::RunId) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -88,10 +88,10 @@ fn code_mode_worker() {
             )
             .unwrap();
             let run = runtime.start(request).await.unwrap();
-            fs::write(dir.join("run-id"), &run.id).unwrap();
+            fs::write(dir.join("run-id"), run.id.as_str()).unwrap();
             std::future::pending::<()>().await;
         }
-        let id = fs::read_to_string(dir.join("run-id")).unwrap();
+        let id = ruza::RunId::from(fs::read_to_string(dir.join("run-id")).unwrap());
         let run = settled(&runtime, &id).await;
         let stage = fs::read_to_string(dir.join("stage")).unwrap();
         let calls = runtime.list_code_mode_calls(&id, None).await.unwrap();

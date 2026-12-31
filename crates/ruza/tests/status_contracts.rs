@@ -12,7 +12,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-async fn until(runtime: &Runtime, id: &str, expected: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, expected: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -539,7 +539,7 @@ fn tripwire_parallel_crash_harness() {
                 ))
                 .await
                 .unwrap();
-            std::fs::write(dir.join("run"), &run.id).unwrap();
+            std::fs::write(dir.join("run"), run.id.as_str()).unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let nodes = runtime.nodes(&run.id).await.unwrap();
@@ -561,18 +561,20 @@ fn tripwire_parallel_crash_harness() {
             std::fs::write(dir.join("ready"), "ready").unwrap();
             std::future::pending::<()>().await;
         }
-        let run_id = std::fs::read_to_string(dir.join("run")).unwrap();
+        let run_id = ruza::RunId::from(std::fs::read_to_string(dir.join("run")).unwrap());
         if action == "resolve" {
             until(&runtime, &run_id, RunStatus::OutcomeUnknown).await;
             let events = runtime.events(&run_id, 0, 100).await.unwrap();
-            let call_id = events
-                .events
-                .iter()
-                .find(|e| e.event_type == "ruza-tool-outcome-unknown")
-                .unwrap()
-                .payload["tool_call_id"]
-                .as_str()
-                .unwrap();
+            let call_id = &ruza::CallId::from(
+                events
+                    .events
+                    .iter()
+                    .find(|e| e.event_type == "ruza-tool-outcome-unknown")
+                    .unwrap()
+                    .payload["tool_call_id"]
+                    .as_str()
+                    .unwrap(),
+            );
             runtime
                 .resolve(
                     &run_id,

@@ -49,7 +49,7 @@ pub(super) fn register(registry: &mut Registry, directory: &Path, binding: Deleg
         .unwrap();
 }
 
-pub(super) async fn write_state(runtime: &Runtime, parent_id: &str, directory: &Path) {
+pub(super) async fn write_state(runtime: &Runtime, parent_id: &ruza::RunId, directory: &Path) {
     let parent = runtime.get_run(parent_id).await.unwrap();
     if directory.join("busy.start").exists() {
         fs::remove_file(directory.join("busy.start")).unwrap();
@@ -76,7 +76,7 @@ pub(super) async fn write_state(runtime: &Runtime, parent_id: &str, directory: &
     if directory.join("busy.release").exists() {
         fs::remove_file(directory.join("busy.release")).unwrap();
         let id = read_json(&directory.join("busy.started"));
-        let foreground = runtime.get_run(id.as_str().unwrap()).await.unwrap();
+        let foreground = runtime.get_run(&id.as_str().unwrap().into()).await.unwrap();
         runtime
             .approve_tool_call(&foreground.id, &foreground.pending_approvals[0].call_id)
             .await

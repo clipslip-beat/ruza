@@ -87,7 +87,7 @@ fn legacy_run_missing_result_fields_keeps_unknown_historical_evidence() {
     assert!(wire["suspend_payload"].is_null());
 }
 
-async fn until(runtime: &Runtime, id: &str, expected: RunStatus) -> ruza::Run {
+async fn until(runtime: &Runtime, id: &ruza::RunId, expected: RunStatus) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -414,7 +414,7 @@ fn projection_cold_harness() {
         } else {
             let state: Value =
                 serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
-            let run_id = state["run"].as_str().unwrap();
+            let run_id = &ruza::RunId::from(state["run"].as_str().unwrap());
             let current = runtime.get_run(run_id).await.unwrap();
             assert_eq!(projection(&current), state["projection"]);
             assert_eq!(

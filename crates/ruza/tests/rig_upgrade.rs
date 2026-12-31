@@ -49,7 +49,7 @@ async fn open(database: &Path, turn: ScriptedTurn, calls: &Calls) -> Runtime {
     Runtime::open(database, registry).await.unwrap()
 }
 
-async fn until(runtime: &Runtime, run: &str, status: RunStatus) -> Run {
+async fn until(runtime: &Runtime, run: &ruza::RunId, status: RunStatus) -> Run {
     let mut last = None;
     for _ in 0..500 {
         let run = runtime.get_run(run).await.unwrap();

@@ -132,7 +132,7 @@ async fn bounded_start(runtime: &Runtime, request: StartRun) -> ruza::Result<ruz
         .await
         .expect("admission blocked by external embedding or runtime lock")
 }
-async fn suspended(runtime: &Runtime, id: &str) {
+async fn suspended(runtime: &Runtime, id: &ruza::RunId) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();

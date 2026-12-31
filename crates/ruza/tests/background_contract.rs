@@ -55,7 +55,11 @@ fn request(thread: &str) -> StartRun {
     )
 }
 
-async fn until<F: Fn(&ruza::Run) -> bool>(runtime: &Runtime, id: &str, predicate: F) -> ruza::Run {
+async fn until<F: Fn(&ruza::Run) -> bool>(
+    runtime: &Runtime,
+    id: &ruza::RunId,
+    predicate: F,
+) -> ruza::Run {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -71,7 +75,7 @@ async fn until<F: Fn(&ruza::Run) -> bool>(runtime: &Runtime, id: &str, predicate
 
 async fn task(
     runtime: &Runtime,
-    parent: &str,
+    parent: &ruza::RunId,
     delivered: bool,
 ) -> ruza::harness::BackgroundTaskRecord {
     tokio::time::timeout(Duration::from_secs(10), async {

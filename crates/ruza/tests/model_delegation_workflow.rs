@@ -113,7 +113,7 @@ fn registry(shape: &str, effects: Arc<AtomicUsize>, mixed: bool) -> Registry {
     registry
 }
 
-async fn until_status(runtime: &Runtime, id: &str, status: RunStatus) -> ruza::Run {
+async fn until_status(runtime: &Runtime, id: &ruza::RunId, status: RunStatus) -> ruza::Run {
     let result = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             let run = runtime.get_run(id).await.unwrap();
@@ -138,7 +138,7 @@ async fn until_status(runtime: &Runtime, id: &str, status: RunStatus) -> ruza::R
     }
 }
 
-async fn pending_child(runtime: &Runtime, parent: &str) -> ruza::Run {
+async fn pending_child(runtime: &Runtime, parent: &ruza::RunId) -> ruza::Run {
     let result = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             let children = runtime.child_invocations(parent).await.unwrap();

@@ -17,7 +17,7 @@ pub struct BackgroundRemoteChildRecord {
     /// Local invocation identity, queryable through the carrier run's existing children endpoint.
     pub invocation_id: String,
     /// Remote run identity from an observable, verified acceptance receipt.
-    pub run_id: Option<String>,
+    pub run_id: Option<crate::RunId>,
     pub status: Option<RunStatus>,
     pub history_lost: bool,
 }
@@ -65,14 +65,14 @@ fn has_known_remote_outcome(child: &crate::delegation::ChildInvocation) -> bool 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BackgroundTaskRecord {
     pub task: super::TaskRecord,
-    pub parent_run_id: String,
-    pub parent_call_id: String,
-    pub parent_thread_id: String,
+    pub parent_run_id: crate::RunId,
+    pub parent_call_id: crate::CallId,
+    pub parent_thread_id: crate::ThreadId,
     pub child_status: Option<RunStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_child: Option<BackgroundRemoteChildRecord>,
     pub inbox_id: Option<String>,
-    pub continuation_run_id: Option<String>,
+    pub continuation_run_id: Option<crate::RunId>,
     pub continuation_status: Option<RunStatus>,
     pub inbox_status: Option<super::ThreadInboxStatus>,
     pub cancel_requested: bool,
@@ -119,7 +119,7 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<BackgroundTaskRecord
 
 pub(crate) async fn cancel_parent_in_tx(
     db: &mut SqliteConnection,
-    parent_run_id: &str,
+    parent_run_id: &crate::RunId,
 ) -> Result<()> {
     sqlx::query("UPDATE thread_inbox SET status='cancelled' WHERE status='queued' AND id IN (SELECT inbox_id FROM background_tasks WHERE parent_run_id=?)")
         .bind(parent_run_id).execute(&mut *db).await?;
@@ -165,7 +165,7 @@ impl crate::Runtime {
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         parent: &crate::Run,
-        call_id: &str,
+        call_id: &crate::CallId,
         target: &crate::DefinitionRef,
         target_snapshot: &Value,
         input: &Value,
@@ -248,7 +248,7 @@ impl crate::Runtime {
 
     pub async fn list_background_tasks(
         &self,
-        parent_run_id: Option<&str>,
+        parent_run_id: Option<&crate::RunId>,
     ) -> Result<Vec<BackgroundTaskRecord>> {
         let rows = if let Some(parent) = parent_run_id {
             let query =
@@ -268,7 +268,7 @@ impl crate::Runtime {
 
     /// Processes only registered work with a known final result. Unknown outcomes stay untouched.
     pub(crate) async fn process_background_results(&self) -> Result<usize> {
-        let cancel: Vec<String> = sqlx::query_scalar("SELECT t.run_id FROM background_tasks b JOIN tasks t ON t.id=b.task_id JOIN runs r ON r.id=t.run_id WHERE b.cancel_requested=1 AND b.inbox_id IS NULL AND json_extract(r.data,'$.status') IN ('waiting','running','suspended') LIMIT 64")
+        let cancel: Vec<crate::RunId> = sqlx::query_scalar("SELECT t.run_id FROM background_tasks b JOIN tasks t ON t.id=b.task_id JOIN runs r ON r.id=t.run_id WHERE b.cancel_requested=1 AND b.inbox_id IS NULL AND json_extract(r.data,'$.status') IN ('waiting','running','suspended') LIMIT 64")
             .fetch_all(&self.inner.pool).await?;
         for run in cancel {
             let _ = Box::pin(self.cancel(&run)).await;
@@ -513,7 +513,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        async fn completed(runtime: &crate::Runtime, id: &str) {
+        async fn completed(runtime: &crate::Runtime, id: &crate::RunId) {
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     if runtime.get_run(id).await.unwrap().status == RunStatus::Success {
@@ -527,7 +527,7 @@ mod tests {
         }
         completed(&runtime, &parent.id).await;
         let parent = runtime.get_run(&parent.id).await.unwrap();
-        let call: String = sqlx::query_scalar("SELECT id FROM calls WHERE run_id=?")
+        let call: crate::CallId = sqlx::query_scalar("SELECT id FROM calls WHERE run_id=?")
             .bind(&parent.id)
             .fetch_one(&runtime.inner.pool)
             .await
@@ -626,7 +626,7 @@ mod tests {
         }
         assert_eq!(
             runtime
-                .get_run(envelope["run_id"].as_str().unwrap())
+                .get_run(&envelope["run_id"].as_str().unwrap().into())
                 .await
                 .unwrap()
                 .output,
