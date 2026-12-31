@@ -360,6 +360,38 @@ automatically. Search with `search` (vector), `search_keywords`,
 - `enqueue_thread_message` queues a request for a thread that is busy; queued requests start in
   order once the thread is free. Webhooks use the same inbox.
 
+### Conversations on chat platforms
+
+A channel connects an agent to a chat app or another place where people write. You implement
+`ChannelAdapter::send` for the platform and pass incoming messages to the runtime; it keeps one
+thread per conversation and remembers across restarts what has been received and sent:
+
+```rust
+let target = Target::new(TargetKind::Agent, "helper");
+let config = ChannelConfig::new("team-chat", target).with_approvers(["U024BE7LH"]);
+registry.register_channel(config, Arc::new(TeamChat::new()))?;
+
+// For every incoming message, for example in the handler of the platform's webhook:
+runtime
+    .receive_channel_message(ChannelMessage::new("team-chat", chat_id, message_id, sender_id, text))
+    .await?;
+```
+
+- A message that the platform delivers twice starts one run. Messages of a conversation run in
+  order; archive its thread to start over.
+- The reply is stored together with the end of the run and goes to the conversation the message came
+  from. The model cannot choose another one. Results of background work follow the same way.
+- What certainly did not arrive is sent again. If nobody can tell, because the process stopped or the
+  platform did not answer, the delivery becomes `Unknown` and waits for `resolve_channel_delivery`
+  instead of being posted twice. If the platform drops repeated IDs, say so with `dedupe_window`, and
+  the runtime tries again by itself.
+- Tool approvals are sent to the conversation when the channel has approvers, and
+  `decide_channel_approval` accepts an answer only from them, in that conversation. Approvals that a
+  delegated child agent waits for are not sent yet.
+
+Ruza has no adapters for particular platforms yet. The [module
+documentation](https://docs.rs/ruza/latest/ruza/channels/) has a complete example.
+
 ### Evaluations
 
 [`evaluation`](https://github.com/clipslip-beat/ruza/blob/main/crates/ruza/examples/evaluation.rs) runs a dataset through a workflow and scores

@@ -140,6 +140,11 @@ pub(crate) fn ensure_request_unreserved(request_id: &str) -> Result<()> {
             "request_id uses a reserved background namespace".into(),
         ));
     }
+    if request_id.starts_with(crate::channels::REQUEST_PREFIX) {
+        return Err(Error::Conflict(
+            "request_id uses a reserved channel namespace".into(),
+        ));
+    }
     Ok(())
 }
 

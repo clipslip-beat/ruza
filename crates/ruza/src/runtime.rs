@@ -387,6 +387,31 @@ pub(crate) fn token() -> String {
 pub(crate) fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
+pub(crate) async fn insert_thread(
+    db: impl sqlx::SqliteExecutor<'_>,
+    title: Option<String>,
+    resource_id: Option<String>,
+) -> Result<Thread> {
+    let resource_id = resource_id.unwrap_or_else(|| "local".into());
+    if resource_id.starts_with("obsjob:") {
+        return Err(Error::Invalid("reserved resource scope".into()));
+    }
+    let time = now();
+    let thread = Thread {
+        id: typed_id(IdKind::Thread).into(),
+        title: title.unwrap_or_default(),
+        archived: false,
+        resource_id,
+        created_at: time.clone(),
+        updated_at: time,
+    };
+    sqlx::query("INSERT INTO threads VALUES (?,?)")
+        .bind(&thread.id)
+        .bind(encode(&thread)?)
+        .execute(db)
+        .await?;
+    Ok(thread)
+}
 pub(crate) fn encode<T: Serialize>(value: &T) -> Result<String> {
     Ok(serde_json::to_string(value)?)
 }
@@ -489,6 +514,13 @@ pub(crate) enum AdmissionOrigin<'a> {
         case_id: &'a str,
         scorer_index: usize,
     },
+}
+
+fn validate_decline_reason(reason: Option<&str>) -> Result<()> {
+    if reason.is_some_and(|value| value.len() > 4096) {
+        return Err(Error::Invalid("rejection reason exceeds 4096 bytes".into()));
+    }
+    Ok(())
 }
 
 /// Write transactions always take the write lock up front: a deferred transaction upgrading after a read
@@ -911,6 +943,7 @@ impl Runtime {
         crate::memory::observations::semantic::start_worker(&runtime)?;
         crate::memory::compaction::start_worker(&runtime)?;
         crate::memory::titles::start_worker(&runtime)?;
+        crate::channels::start_workers(&runtime).await?;
         Ok(runtime)
     }
     async fn sync_registered_definitions(&self) -> Result<()> {
@@ -1566,27 +1599,7 @@ impl Runtime {
         title: Option<String>,
         resource_id: Option<String>,
     ) -> Result<Thread> {
-        if resource_id
-            .as_deref()
-            .is_some_and(|id| id.starts_with("obsjob:"))
-        {
-            return Err(Error::Invalid("reserved resource scope".into()));
-        }
-        let time = now();
-        let thread = Thread {
-            id: typed_id(IdKind::Thread).into(),
-            title: title.unwrap_or_default(),
-            archived: false,
-            resource_id: resource_id.unwrap_or_else(|| "local".into()),
-            created_at: time.clone(),
-            updated_at: time,
-        };
-        sqlx::query("INSERT INTO threads VALUES (?,?)")
-            .bind(&thread.id)
-            .bind(encode(&thread)?)
-            .execute(&self.inner.pool)
-            .await?;
-        Ok(thread)
+        insert_thread(&self.inner.pool, title, resource_id).await
     }
     pub async fn list_threads(&self) -> Result<Vec<Thread>> {
         self.list_threads_filtered(None).await
@@ -1943,6 +1956,9 @@ impl Runtime {
             data["suspended"] = serde_json::to_value(&run.suspended)?;
             data["suspend_payload"] = serde_json::to_value(&run.suspend_payload)?;
         }
+        let requested_approval = (kind == crate::EventKind::ToolCallApproval)
+            .then(|| data["approval"]["id"].as_str().map(str::to_owned))
+            .flatten();
         let (event_type, from, payload) = crate::events::encode_public(
             kind,
             data,
@@ -1968,6 +1984,13 @@ impl Runtime {
             .bind(encode(&event)?)
             .execute(&mut **tx)
             .await?;
+        if let Some(approval_id) = requested_approval {
+            crate::channels::queue_approval_in_tx(tx, run, &approval_id).await?;
+        } else if kind == crate::EventKind::RuzaRunStatus
+            && crate::delegation::terminal(&run.status)
+        {
+            crate::channels::queue_reply_in_tx(tx, run).await?;
+        }
         Ok(())
     }
     /// Durably accepts a run and schedules execution. The same request ID and content returns the original run;
@@ -4825,7 +4848,28 @@ impl Runtime {
         run_id: &crate::RunId,
         tool_call_id: &crate::CallId,
     ) -> Result<Approval> {
-        self.decide_tool_call(run_id, tool_call_id, Decision::Approve, None)
+        self.decide_tool_call(run_id, tool_call_id, Decision::Approve, None, None)
+            .await
+    }
+
+    /// Decides for a person on a channel, who is recorded with the decision.
+    pub(crate) async fn decide_tool_call_as(
+        &self,
+        run_id: &crate::RunId,
+        tool_call_id: &crate::CallId,
+        approve: bool,
+        reason: Option<String>,
+        sender_id: &str,
+    ) -> Result<Approval> {
+        let decision = if approve {
+            Decision::Approve
+        } else {
+            Decision::Reject
+        };
+        // An approval carries no reason, so repeating the same decision stays a repeat.
+        let reason = reason.filter(|_| !approve);
+        validate_decline_reason(reason.as_deref())?;
+        self.decide_tool_call(run_id, tool_call_id, decision, reason, Some(sender_id))
             .await
     }
 
@@ -4836,10 +4880,8 @@ impl Runtime {
         tool_call_id: &crate::CallId,
         reason: Option<String>,
     ) -> Result<Approval> {
-        if reason.as_ref().is_some_and(|value| value.len() > 4096) {
-            return Err(Error::Invalid("rejection reason exceeds 4096 bytes".into()));
-        }
-        self.decide_tool_call(run_id, tool_call_id, Decision::Reject, reason)
+        validate_decline_reason(reason.as_deref())?;
+        self.decide_tool_call(run_id, tool_call_id, Decision::Reject, reason, None)
             .await
     }
 
@@ -4849,6 +4891,7 @@ impl Runtime {
         tool_call_id: &crate::CallId,
         decision: Decision,
         reason: Option<String>,
+        sender_id: Option<&str>,
     ) -> Result<Approval> {
         let _guard = self.inner.gate.lock().await;
         if self.inner.shutdown.is_cancelled() {
@@ -4865,7 +4908,7 @@ impl Runtime {
             != 0
         {
             return self
-                .decide_code_mode_call(tx, run_id, tool_call_id, decision, reason)
+                .decide_code_mode_call(tx, run_id, tool_call_id, decision, reason, sender_id)
                 .await;
         }
         let row = sqlx::query("SELECT a.data,c.node_instance_id,n.kind,c.input,c.version,c.tool_id,c.status,c.kind FROM approvals a JOIN calls c ON c.id=json_extract(a.data,'$.call_id') AND c.run_id=a.run_id JOIN node_instances n ON n.id=c.node_instance_id WHERE a.run_id=? AND c.id=?")
@@ -4948,6 +4991,9 @@ impl Runtime {
             .bind(&approval_id)
             .execute(&mut *tx)
             .await?;
+        if let Some(sender_id) = sender_id {
+            crate::channels::record_decision_in_tx(&mut tx, &approval.id, sender_id).await?;
+        }
         let changed =
             sqlx::query("UPDATE calls SET status=? WHERE id=? AND run_id=? AND status='pending'")
                 .bind(if wanted == ApprovalStatus::Approved {
@@ -5082,6 +5128,7 @@ impl Runtime {
         call_id: &crate::CallId,
         decision: Decision,
         reason: Option<String>,
+        sender_id: Option<&str>,
     ) -> Result<Approval> {
         let row = sqlx::query("SELECT a.data,cm.status,cm.input,cm.version,cm.tool_id,c.id,c.status,c.input,e.source,e.tools,c.node_instance_id FROM code_mode_calls cm JOIN approvals a ON json_extract(a.data,'$.call_id')=cm.id AND a.run_id=cm.run_id JOIN calls c ON c.id=cm.outer_call_id AND c.run_id=cm.run_id JOIN code_mode_executions e ON e.outer_call_id=c.id WHERE cm.id=? AND cm.run_id=?")
             .bind(call_id).bind(run_id).fetch_optional(&mut *tx).await?
@@ -5149,6 +5196,9 @@ impl Runtime {
             .bind(&approval.id)
             .execute(&mut *tx)
             .await?;
+        if let Some(sender_id) = sender_id {
+            crate::channels::record_decision_in_tx(&mut tx, &approval.id, sender_id).await?;
+        }
         let changed = sqlx::query(
             "UPDATE code_mode_calls SET status=?,updated_at=? WHERE id=? AND status='pending'",
         )

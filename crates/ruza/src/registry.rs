@@ -325,6 +325,7 @@ pub struct Registry {
         Option<crate::memory::observations::semantic::SemanticObservationConfig>,
     conversation_compaction: Option<crate::memory::ConversationCompactionConfig>,
     thread_titles: Option<crate::memory::ThreadTitleConfig>,
+    pub(crate) channels: HashMap<String, crate::channels::RegisteredChannel>,
     message_recall: Option<(
         crate::memory::MessageRecallPolicy,
         Arc<dyn crate::retrieval::Embedder>,
@@ -442,6 +443,23 @@ impl Registry {
 
     pub(crate) fn thread_titles(&self) -> Option<&crate::memory::ThreadTitleConfig> {
         self.thread_titles.as_ref()
+    }
+
+    /// Connects a platform account; see [`channels`](crate::channels).
+    pub fn register_channel(
+        &mut self,
+        config: crate::channels::ChannelConfig,
+        adapter: Arc<dyn crate::channels::ChannelAdapter>,
+    ) -> Result<()> {
+        config.validate()?;
+        if self.channels.contains_key(&config.name) {
+            return Err(Error::Conflict("channel is already registered".into()));
+        }
+        self.channels.insert(
+            config.name.clone(),
+            crate::channels::RegisteredChannel { config, adapter },
+        );
+        Ok(())
     }
     /// Sets the automatic semantic recall policy and embedder; hits are frozen at admission and not re-queried on recovery.
     pub fn register_semantic_recall(

@@ -274,7 +274,7 @@ fn inbox_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ThreadInboxItem> {
     })
 }
 
-async fn get_inbox_by_id(
+pub(crate) async fn get_inbox_by_id(
     db: &mut SqliteConnection,
     inbox_id: &str,
 ) -> Result<Option<ThreadInboxItem>> {
@@ -287,7 +287,7 @@ async fn get_inbox_by_id(
         .transpose()
 }
 
-async fn get_inbox_by_request_id(
+pub(crate) async fn get_inbox_by_request_id(
     db: &mut SqliteConnection,
     request_id: &str,
 ) -> Result<Option<ThreadInboxItem>> {
@@ -478,6 +478,99 @@ impl crate::Runtime {
         Ok(())
     }
 
+    /// Checks a message and adds it to the end of its thread's queue. Also returns whether the
+    /// thread is idle, so that the caller can dispatch the message once it has committed.
+    pub(crate) async fn insert_inbox_in_tx(
+        &self,
+        tx: &mut crate::runtime::WriteTxn<'_>,
+        start: &crate::StartRun,
+    ) -> Result<(String, bool)> {
+        self.validate_inbox_start_in_tx(tx.db(), start).await?;
+
+        if sqlx::query("SELECT id FROM runs WHERE request_id=?")
+            .bind(&start.request_id)
+            .fetch_optional(tx.db())
+            .await?
+            .is_some()
+        {
+            return Err(Error::Conflict(
+                "request_id is already used for another run".into(),
+            ));
+        }
+        if sqlx::query("SELECT id FROM tasks WHERE request_id=?")
+            .bind(&start.request_id)
+            .fetch_optional(tx.db())
+            .await?
+            .is_some()
+        {
+            return Err(Error::Conflict(
+                "request_id is already used for a task".into(),
+            ));
+        }
+        if sqlx::query(
+            "SELECT request_id FROM judge_reservations WHERE request_id=? OR thread_id=?",
+        )
+        .bind(&start.request_id)
+        .bind(&start.thread_id)
+        .fetch_optional(tx.db())
+        .await?
+        .is_some()
+        {
+            return Err(Error::Conflict(
+                "request or thread is already reserved by an experiment judge".into(),
+            ));
+        }
+
+        let raw_thread: Option<String> = sqlx::query_scalar("SELECT data FROM threads WHERE id=?")
+            .bind(&start.thread_id)
+            .fetch_optional(tx.db())
+            .await?;
+        let raw_thread =
+            raw_thread.ok_or_else(|| Error::NotFound("thread does not exist".into()))?;
+        if sqlx::query("SELECT 1 FROM agent_previews WHERE thread_id=?")
+            .bind(&start.thread_id)
+            .fetch_optional(tx.db())
+            .await?
+            .is_some()
+        {
+            return Err(Error::Conflict(
+                "preview thread cannot accept queued messages".into(),
+            ));
+        }
+        let thread: crate::Thread = crate::runtime::decode(&raw_thread)?;
+        if thread.archived {
+            return Err(Error::Conflict(
+                "thread is archived; unarchive it first".into(),
+            ));
+        }
+
+        let next_seq: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(seq),0)+1 FROM thread_inbox WHERE thread_id=?")
+                .bind(&start.thread_id)
+                .fetch_one(tx.db())
+                .await?;
+        let id = format!("inb_{}", uuid::Uuid::now_v7().simple());
+        let created_at = crate::runtime::now();
+        sqlx::query(
+            "INSERT INTO thread_inbox(id,thread_id,seq,request_id,status,run_id,data,created_at) VALUES(?,?,?,?,'queued',NULL,?,?)",
+        )
+        .bind(&id)
+        .bind(&start.thread_id)
+        .bind(next_seq)
+        .bind(&start.request_id)
+        .bind(crate::runtime::encode(start)?)
+        .bind(&created_at)
+        .execute(tx.db())
+        .await?;
+
+        let idle = !thread_has_active_run(tx.db(), &start.thread_id).await?;
+        self.inner
+            .has_inbox
+            .store(true, std::sync::atomic::Ordering::Release);
+        tx.mark_scheduler_dirty();
+        Ok((id, idle))
+    }
+
     /// Enqueues a `StartRun` request on a thread's FIFO inbox, immediately dispatching if the thread is idle.
     pub async fn enqueue_thread_message(&self, start: crate::StartRun) -> Result<ThreadInboxItem> {
         let (inbox_id, should_dispatch) = {
@@ -521,93 +614,9 @@ impl crate::Runtime {
             }
 
             super::background::ensure_request_unreserved(&start.request_id)?;
-            self.validate_inbox_start_in_tx(tx.db(), &start).await?;
-
-            if sqlx::query("SELECT id FROM runs WHERE request_id=?")
-                .bind(&start.request_id)
-                .fetch_optional(tx.db())
-                .await?
-                .is_some()
-            {
-                return Err(Error::Conflict(
-                    "request_id is already used for another run".into(),
-                ));
-            }
-            if sqlx::query("SELECT id FROM tasks WHERE request_id=?")
-                .bind(&start.request_id)
-                .fetch_optional(tx.db())
-                .await?
-                .is_some()
-            {
-                return Err(Error::Conflict(
-                    "request_id is already used for a task".into(),
-                ));
-            }
-            if sqlx::query(
-                "SELECT request_id FROM judge_reservations WHERE request_id=? OR thread_id=?",
-            )
-            .bind(&start.request_id)
-            .bind(&start.thread_id)
-            .fetch_optional(tx.db())
-            .await?
-            .is_some()
-            {
-                return Err(Error::Conflict(
-                    "request or thread is already reserved by an experiment judge".into(),
-                ));
-            }
-
-            let raw_thread: Option<String> =
-                sqlx::query_scalar("SELECT data FROM threads WHERE id=?")
-                    .bind(&start.thread_id)
-                    .fetch_optional(tx.db())
-                    .await?;
-            let raw_thread =
-                raw_thread.ok_or_else(|| Error::NotFound("thread does not exist".into()))?;
-            if sqlx::query("SELECT 1 FROM agent_previews WHERE thread_id=?")
-                .bind(&start.thread_id)
-                .fetch_optional(tx.db())
-                .await?
-                .is_some()
-            {
-                return Err(Error::Conflict(
-                    "preview thread cannot accept queued messages".into(),
-                ));
-            }
-            let thread: crate::Thread = crate::runtime::decode(&raw_thread)?;
-            if thread.archived {
-                return Err(Error::Conflict(
-                    "thread is archived; unarchive it first".into(),
-                ));
-            }
-
-            let next_seq: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(MAX(seq),0)+1 FROM thread_inbox WHERE thread_id=?",
-            )
-            .bind(&start.thread_id)
-            .fetch_one(tx.db())
-            .await?;
-            let id = format!("inb_{}", uuid::Uuid::now_v7().simple());
-            let created_at = crate::runtime::now();
-            sqlx::query(
-                "INSERT INTO thread_inbox(id,thread_id,seq,request_id,status,run_id,data,created_at) VALUES(?,?,?,?,'queued',NULL,?,?)",
-            )
-            .bind(&id)
-            .bind(&start.thread_id)
-            .bind(next_seq)
-            .bind(&start.request_id)
-            .bind(crate::runtime::encode(&start)?)
-            .bind(&created_at)
-            .execute(tx.db())
-            .await?;
-
-            let idle = !thread_has_active_run(tx.db(), &start.thread_id).await?;
-            self.inner
-                .has_inbox
-                .store(true, std::sync::atomic::Ordering::Release);
-            tx.mark_scheduler_dirty();
+            let inserted = self.insert_inbox_in_tx(&mut tx, &start).await?;
             tx.commit().await?;
-            (id, idle)
+            inserted
         };
 
         if should_dispatch {

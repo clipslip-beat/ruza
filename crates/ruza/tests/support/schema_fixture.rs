@@ -119,8 +119,13 @@ pub async fn strip_v20(pool: &sqlx::SqlitePool) {
 
 #[allow(dead_code)]
 pub async fn strip_v22(pool: &sqlx::SqlitePool) {
-    // Version 23 added `model_replies`.
-    for table in ["model_replies", "thread_jobs"] {
+    // Version 23 added `model_replies`, version 24 the channel tables.
+    for table in [
+        "channel_deliveries",
+        "channel_threads",
+        "model_replies",
+        "thread_jobs",
+    ] {
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
             .execute(pool)
             .await

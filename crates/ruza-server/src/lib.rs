@@ -239,6 +239,7 @@ impl IntoResponse for ApiError {
                 (StatusCode::UNPROCESSABLE_ENTITY, ErrorCode::Invalid, s)
             }
             ApiError::Sdk(Error::Conflict(s)) => (StatusCode::CONFLICT, ErrorCode::Conflict, s),
+            ApiError::Sdk(Error::Forbidden(s)) => (StatusCode::FORBIDDEN, ErrorCode::Forbidden, s),
             ApiError::Sdk(Error::DelegationBusy) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::custom("delegation_busy"),

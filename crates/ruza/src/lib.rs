@@ -97,6 +97,7 @@ mod agent;
 pub use agent::input_review::InputModeration;
 pub use agent::response_cache::ResponseCache;
 pub use agent::selection::AgentSelection;
+pub mod channels;
 pub mod code_mode;
 pub mod config;
 pub mod context;
@@ -192,6 +193,9 @@ pub enum Error {
     /// Conflict in run state, definition version, or idempotent request.
     #[error("{0}")]
     Conflict(String),
+    /// The caller is known but may not do this.
+    #[error("{0}")]
+    Forbidden(String),
     /// Storage or other internal operation failed.
     #[error("{0}")]
     Internal(String),
@@ -243,6 +247,7 @@ impl Error {
             Self::NotFound(_) => ErrorCode::NotFound,
             Self::Invalid(_) => ErrorCode::Invalid,
             Self::Conflict(_) => ErrorCode::Conflict,
+            Self::Forbidden(_) => ErrorCode::Forbidden,
             Self::Internal(_) => ErrorCode::Internal,
             Self::Provider { code, .. } | Self::KnownToolFailure { code, .. } => code.clone(),
             Self::ProcessorAbort { .. } => ErrorCode::ProcessorAborted,

@@ -230,6 +230,28 @@ registry.register_workflow(Workflow::new("triage", "1", N::sequence("root", vec!
 - `enqueue_task(TaskSpec::new(request_id, target, input, due_at))` 在指定时间启动一次运行；任务支持列出、取消和重试。
 - `enqueue_thread_message` 为忙碌的线程将请求排入队列；一旦线程空闲，排队的请求会按顺序启动。Webhook 使用相同的收件箱。
 
+### 聊天平台中的会话
+
+通道（channel）将 Agent 连接到聊天应用或其他供人发送消息的平台。你只需为对应平台实现 `ChannelAdapter::send`，并将收到的消息交给运行时；运行时会为每个会话维护一个独立的线程，并在重启后依然记住已接收和已发送的内容：
+
+```rust
+let target = Target::new(TargetKind::Agent, "helper");
+let config = ChannelConfig::new("team-chat", target).with_approvers(["U024BE7LH"]);
+registry.register_channel(config, Arc::new(TeamChat::new()))?;
+
+// 每收到一条消息时调用，例如在平台的 Webhook 处理函数中：
+runtime
+    .receive_channel_message(ChannelMessage::new("team-chat", chat_id, message_id, sender_id, text))
+    .await?;
+```
+
+- 即使平台将同一条消息投递两次，也只会启动一次运行。同一会话中的消息按顺序执行；若要重新开始，请归档其线程。
+- 回复内容会与运行结束状态一并存储，并发送回消息所在的原会话，模型无法将其发往其他会话。后台任务的结果也遵循同样的路径。
+- 确认未送达的消息会重新发送。如果因进程中止或平台未响应而无法判断送达状态，该次投递会标记为 `Unknown` 并等待 `resolve_channel_delivery` 处理，而不会重复发送。如果平台会自动忽略重复的 ID，可通过 `dedupe_window` 说明这一点，运行时便会自行重试。
+- 当通道配置了审批人时，工具审批请求会发送到该会话中，且 `decide_channel_approval` 仅接受来自该会话内这些审批人的答复。委派的子 Agent 所等待的审批暂不会发送。
+
+Ruza 暂未内置针对特定平台的适配器。完整示例请参阅[模块文档](https://docs.rs/ruza/latest/ruza/channels/)。
+
 ### 评估
 
 [`evaluation`](crates/ruza/examples/evaluation.rs) 通过工作流运行数据集并对其评分：

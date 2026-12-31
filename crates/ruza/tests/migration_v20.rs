@@ -95,7 +95,7 @@ async fn v19_history_survives_upgrade_and_reopens_without_replay() {
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            23
+            24
         );
         let rows = sqlx::query(
             "SELECT version,input,status,output,error FROM code_mode_calls ORDER BY ordinal",

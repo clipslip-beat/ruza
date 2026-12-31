@@ -11,7 +11,7 @@ pub(crate) async fn migrate(
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(pool)
         .await?;
-    if (2..=23).contains(&version) {
+    if (2..=24).contains(&version) {
         let columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('calls')")
                 .fetch_all(pool)
@@ -333,6 +333,15 @@ pub(crate) async fn migrate(
             migrate_v23(pool).await?;
         }
         validate_v23(pool).await?;
+        if version < 24 {
+            if version == 23 {
+                let mut backup = path.as_os_str().to_os_string();
+                backup.push(format!(".pre-v24-{}.sqlite", crate::runtime::token()));
+                crate::workspace_files::backup(pool, Path::new(&backup)).await?;
+            }
+            migrate_v24(pool).await?;
+        }
+        validate_v24(pool).await?;
         return Ok(());
     }
     if version != 0 {
@@ -854,7 +863,9 @@ pub(crate) async fn migrate(
     migrate_v22(pool).await?;
     validate_v22(pool).await?;
     migrate_v23(pool).await?;
-    validate_v23(pool).await
+    validate_v23(pool).await?;
+    migrate_v24(pool).await?;
+    validate_v24(pool).await
 }
 
 async fn migrate_v3(pool: &SqlitePool) -> Result<()> {
@@ -1982,6 +1993,30 @@ async fn validate_v22(pool: &SqlitePool) -> Result<()> {
             "database v22 thread job structure is incomplete, cannot recover safely".into(),
         ));
     }
+    Ok(())
+}
+
+async fn validate_v24(pool: &SqlitePool) -> Result<()> {
+    let [threads, _, deliveries, _] = crate::channels::CHANNELS_V24_DDL;
+    if !has_table(pool, "channel_threads", threads).await?
+        || !has_table(pool, "channel_deliveries", deliveries).await?
+    {
+        return Err(Error::Conflict(
+            "database v24 channel structure is incomplete, cannot recover safely".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn migrate_v24(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin_with(crate::runtime::BEGIN_WRITE).await?;
+    for ddl in crate::channels::CHANNELS_V24_DDL {
+        sqlx::query(ddl).execute(&mut *tx).await?;
+    }
+    sqlx::query("PRAGMA user_version=24")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
