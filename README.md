@@ -242,6 +242,8 @@ runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into
   tokens count toward the run's usage and budget. `register_input_review` does the same with your own
   asynchronous check, such as a moderation service. An input that was refused, or never got a verdict,
   stays visible in the thread but is left out of the history, summaries, and recall of later runs.
+  Automatic recall searches before input processors and reviews run, so its embedding model receives
+  the input exactly as it was sent.
 - Built-in processors (`Registry::register_builtin_processors`): `ruza.unicode_normalize` folds
   text to NFKC and strips zero-width and bidirectional control characters that can hide
   instructions; `ruza.redact` replaces or blocks email addresses, phone numbers, Luhn-checked card
