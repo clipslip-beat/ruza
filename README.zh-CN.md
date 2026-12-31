@@ -24,7 +24,7 @@ cargo run --locked -p ruza --example crash_recovery
 ```
 
 > [!IMPORTANT]
-> Ruza 目前处于 Alpha 开发者预览阶段（`0.1.0-alpha.1`）。API 与 SQLite 表结构仍在变动中，
+> Ruza 目前处于 Alpha 开发者预览阶段（`0.1.0-alpha.2`）。API 与 SQLite 表结构仍在变动中，
 > 也尚未经过生产环境的实战检验。
 > 已验证与未验证的范围请参见[项目状态](#项目状态)。
 
@@ -56,7 +56,7 @@ Ruza 需要 Rust 1.97.1 或更高版本。支持 macOS 和 Linux；在 Windows �
 
 ```toml
 [dependencies]
-ruza = "0.1.0-alpha.1"
+ruza = "0.1.0-alpha.2"
 ```
 
 接下来请参阅[使用 SDK 构建](#使用-sdk-构建)。各 crate 为 MCP、OpenTelemetry、代码模式、WebAssembly 工具以及对等网络提供了可选特性；参见 [SDK Cargo 特性](#sdk-cargo-特性)。
@@ -66,8 +66,8 @@ ruza = "0.1.0-alpha.1"
 该命令可通过 HTTP 暴露运行时、创建应用项目，并附带一个示例终端 Agent。只有显式指定版本号，Cargo 才会安装预发布版本：
 
 ```sh
-cargo install --locked ruza-cli --version 0.1.0-alpha.1                          # default features
-cargo install --locked ruza-cli --version 0.1.0-alpha.1 --features iroh,wasm     # add optional features
+cargo install --locked ruza-cli --version 0.1.0-alpha.2                          # default features
+cargo install --locked ruza-cli --version 0.1.0-alpha.2 --features iroh,wasm     # add optional features
 ```
 
 [releases 页面](https://github.com/clipslip-beat/ruza/releases)提供了适用于 x86-64 Linux 和 Apple Silicon Mac 的预构建二进制文件，已内置 `iroh` 与 `wasm` 特性。macOS 二进制文件未经过公证（notarized）。如需从克隆的仓库源码构建，请运行 `cargo install --locked --path crates/ruza-cli`；`rustup` 会自动安装 `rust-toolchain.toml` 中锁定的工具链。
@@ -105,7 +105,7 @@ let run = runtime
     .await?;
 ```
 
-要新建应用，`ruza new my-app --sdk-path /path/to/ruza` 会创建一个嵌入了 SDK 与 `/v1` 服务端的项目，`ruza dev --project my-app` 则会在每次修改时重新构建并重启。
+要新建应用，`ruza new my-app` 会创建一个嵌入了 crates.io 上的 SDK 与 `/v1` 服务端的项目，`ruza dev --project my-app` 则会在每次修改时重新构建并重启。如需改用本地检出的代码构建，可加上 `--sdk-path /path/to/ruza`。
 
 以下每个示例都使用脚本化模型离线运行：
 
@@ -133,6 +133,7 @@ let run = runtime
 - `Runtime::events(run_id, after, limit)` 分页读取持久化事件日志；`subscribe` 与 `watch_run` 会通知你新的提交。从游标重连绝不会重新执行任何内容。
 - 运行状态分为 `waiting`、`running`、`suspended`（等待审批或输入）、`outcome_unknown` 或终态（`success`、`failed`、`canceled`、`tripwire`）。`Runtime::cancel` 可停止运行；`shutdown` 会在退出前排空正在进行的工作。
 - 调用 `Runtime::open` 时，中断的运行会从最近一次提交恢复。已启动但未保存结果的工具会变为 `outcome_unknown`；使用 `Runtime::resolve(run, call, Resolution::Completed { output } | Resolution::Failed { error })` 结算它们。
+- 定义版本不可变。数据库会记录所有见过的工具、Agent 和工作流版本，因此修改提示词、模型或 Schema 时请使用新版本；否则 `Runtime::open` 会返回指明该定义的冲突。在旧版本尚有未完成的运行时请保留其注册，并通过 `Registry::set_current_definition` 指定新运行所使用的版本。
 
 ### 工具与审批
 
@@ -425,7 +426,7 @@ ruza --model ollama/qwen3-coder                     # local Ollama (no API key n
 | `ruza models` | 列出提供方或自定义 `--base-url` 端点公开的模型 |
 | `ruza serve` | 启动 `/v1` HTTP 与 WebSocket API 服务（[详情](#运行服务端ruza-serve)） |
 | `ruza mcp` | 通过 stdio 向 MCP 客户端提供工作流与非交互式 Agent |
-| `ruza new PATH --sdk-path DIR` | 创建嵌入 SDK 与服务端的应用项目 |
+| `ruza new PATH [--sdk-path DIR]` | 创建嵌入 SDK 与服务端的应用项目 |
 | `ruza dev [--project DIR]` | 每当 `src/` 或 `Cargo.toml` 变化时重新构建并重启该项目 |
 | `ruza remote`、`sync`、`iroh-id`、`agent-binding` | iroh 网络功能（[详情](#基于-iroh-的对等网络)）；需要 `iroh` 特性 |
 

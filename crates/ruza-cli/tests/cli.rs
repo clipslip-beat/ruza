@@ -431,6 +431,55 @@ async fn new_scaffolds_paths_with_spaces_and_refuses_overwrite() {
     );
     let second = invoke(&project, &repository).await;
     assert!(!second.status.success());
+
+    let missing = invoke(&dir.path().join("other"), dir.path()).await;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("crates/ruza"));
+    assert!(!dir.path().join("other").exists());
+}
+
+#[tokio::test]
+async fn new_depends_on_the_matching_crates_io_release_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("my-app");
+    let created = tokio::process::Command::new(env!("CARGO_BIN_EXE_ruza"))
+        .arg("new")
+        .arg(&project)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let read = |path: std::path::PathBuf| -> toml::Value {
+        toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let manifest = read(project.join("Cargo.toml"));
+    for name in ["ruza", "ruza-server"] {
+        assert_eq!(
+            manifest["dependencies"][name].as_str(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+    }
+    // The derive macro only works with the SDK's own major version of schemars.
+    let own = read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"));
+    let used = own["dependencies"]["schemars"].as_str().unwrap();
+    assert_eq!(
+        manifest["dependencies"]["schemars"].as_str(),
+        used.split('.').next()
+    );
+    assert_eq!(
+        manifest["package"]["rust-version"].as_str(),
+        Some(env!("CARGO_PKG_RUST_VERSION"))
+    );
+    let ignored = std::fs::read_to_string(project.join(".gitignore")).unwrap();
+    assert!(ignored.contains("ruza.db"), "{ignored}");
+    assert_eq!(
+        read(project.join("rust-toolchain.toml"))["toolchain"]["channel"].as_str(),
+        Some(env!("CARGO_PKG_RUST_VERSION"))
+    );
 }
 
 #[cfg(unix)]

@@ -223,9 +223,9 @@ enum Command {
     New {
         /// Directory to create; it must not exist yet.
         path: PathBuf,
-        /// Path to a local checkout of the Ruza repository.
+        /// Use the crates in a local checkout of the Ruza repository instead of crates.io.
         #[arg(long)]
-        sdk_path: PathBuf,
+        sdk_path: Option<PathBuf>,
     },
     /// Rebuild and restart an application project when its sources change.
     Dev {
@@ -449,8 +449,14 @@ async fn main() -> ExitCode {
             serve::run(*args).await.map_err(|error| error.to_string())
         }
         Some(Command::Mcp(args)) => serve::mcp(args).await.map_err(|error| error.to_string()),
-        Some(Command::New { path, sdk_path }) => scaffold::create(&path, &sdk_path)
+        Some(Command::New { path, sdk_path }) => scaffold::create(&path, sdk_path.as_deref())
             .await
+            .map(|()| {
+                println!(
+                    "Created {0}. Run it with: ruza dev --project {0:?}",
+                    path.display()
+                )
+            })
             .map_err(|error| error.to_string()),
         Some(Command::Dev { project }) => {
             dev::run(&project).await.map_err(|error| error.to_string())

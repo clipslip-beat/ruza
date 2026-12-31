@@ -83,17 +83,18 @@ async fn wait_child(child: &mut Option<Child>) -> std::io::Result<ExitStatus> {
 }
 
 async fn build(project: &Path) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    // Progress and compiler errors go straight to the terminal: a first build takes minutes.
     let output = Command::new("cargo")
         .args(["build", "--message-format=json-render-diagnostics"])
         .current_dir(project)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .kill_on_drop(true)
-        .output()
+        .spawn()?
+        .wait_with_output()
         .await?;
     if !output.status.success() {
-        eprintln!(
-            "build failed, keeping current server: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        eprintln!("build failed; waiting for source changes");
         return Ok(None);
     }
     let executables: Vec<PathBuf> = output

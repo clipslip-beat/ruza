@@ -23,7 +23,7 @@ chrono = "0.4"
 libc = "0.2"
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
-ruza = { version = "0.1.0-alpha.1", path = "../ruza" }
+ruza = { version = "0.1.0-alpha.2", path = "../ruza" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

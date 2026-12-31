@@ -6,6 +6,8 @@ struct Package {
     name: String,
     version: &'static str,
     edition: &'static str,
+    #[serde(rename = "rust-version")]
+    rust_version: &'static str,
 }
 
 #[derive(Serialize)]
@@ -41,20 +43,27 @@ struct Manifest {
     profile: Profiles,
 }
 
-pub async fn create(path: &Path, sdk_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+/// Creates an application project. It depends on the crates.io release that matches this binary,
+/// or on the crates in `sdk_path`, a local checkout of the repository.
+pub async fn create(
+    path: &Path,
+    sdk_path: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if path.exists() {
         return Err("target path already exists, refusing to overwrite".into());
     }
-    let sdk_root = sdk_path.canonicalize()?;
-    let sdk = if sdk_root.join("crates/ruza").exists() {
-        sdk_root
-    } else if sdk_root.join("oss/crates/ruza").exists() {
-        sdk_root.join("oss").canonicalize()?
-    } else {
-        sdk_root
+    let sdk_crate = |name: &str| -> Result<Dependency, String> {
+        let Some(root) = sdk_path else {
+            return Ok(Dependency::Version(env!("CARGO_PKG_VERSION")));
+        };
+        let directory = root.join("crates").join(name);
+        let path = directory
+            .canonicalize()
+            .map_err(|error| format!("cannot use {}: {error}", directory.display()))?;
+        Ok(Dependency::Path {
+            path: path.to_string_lossy().into_owned(),
+        })
     };
-    let core = sdk.join("crates/ruza").canonicalize()?;
-    let server = sdk.join("crates/ruza-server").canonicalize()?;
     let name = path
         .file_name()
         .and_then(|v| v.to_str())
@@ -74,19 +83,10 @@ pub async fn create(path: &Path, sdk_path: &Path) -> Result<(), Box<dyn std::err
         name
     };
     let mut dependencies = BTreeMap::new();
-    dependencies.insert(
-        "ruza",
-        Dependency::Path {
-            path: core.to_string_lossy().into_owned(),
-        },
-    );
-    dependencies.insert(
-        "ruza-server",
-        Dependency::Path {
-            path: server.to_string_lossy().into_owned(),
-        },
-    );
-    dependencies.insert("schemars", Dependency::Version("0.8"));
+    dependencies.insert("ruza", sdk_crate("ruza")?);
+    dependencies.insert("ruza-server", sdk_crate("ruza-server")?);
+    // Tool types derive `JsonSchema`, so this must be the major version the SDK uses.
+    dependencies.insert("schemars", Dependency::Version("1"));
     dependencies.insert(
         "serde",
         Dependency::WithFeatures {
@@ -107,6 +107,7 @@ pub async fn create(path: &Path, sdk_path: &Path) -> Result<(), Box<dyn std::err
             name,
             version: "0.1.0",
             edition: "2024",
+            rust_version: env!("CARGO_PKG_RUST_VERSION"),
         },
         dependencies,
         workspace: BTreeMap::new(),
@@ -124,31 +125,21 @@ pub async fn create(path: &Path, sdk_path: &Path) -> Result<(), Box<dyn std::err
     tokio::fs::create_dir_all(path.join("src")).await?;
     tokio::fs::write(path.join("Cargo.toml"), toml::to_string(&manifest)?).await?;
     tokio::fs::write(path.join("src/main.rs"), SOURCE).await?;
-    tokio::fs::copy(
-        sdk.join("rust-toolchain.toml"),
-        path.join("rust-toolchain.toml"),
-    )
-    .await?;
+    // rustup then installs a compiler that is new enough for the SDK, whatever the default is.
+    let toolchain = match sdk_path {
+        Some(root) => tokio::fs::read_to_string(root.join("rust-toolchain.toml")).await?,
+        None => concat!(
+            "[toolchain]\nchannel = \"",
+            env!("CARGO_PKG_RUST_VERSION"),
+            "\"\nprofile = \"minimal\"\ncomponents = [\"rustfmt\", \"clippy\"]\n"
+        )
+        .into(),
+    };
+    tokio::fs::write(path.join("rust-toolchain.toml"), toolchain).await?;
+    // The database holds conversations and tool results.
+    tokio::fs::write(path.join(".gitignore"), "/target\n/ruza.db*\n").await?;
     Ok(())
 }
 
-const SOURCE: &str = r#"use std::sync::Arc;
-use ruza::{Registry, Runtime, Workflow, WorkflowNode};
-use ruza_server::{ServerConfig, serve};
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut registry = Registry::new();
-    registry.register_tool::<String, String, _>("echo", "1", false, |_, input| Ok(input))?;
-    registry.register_workflow(Workflow::new(
-        "echo",
-        "1",
-        WorkflowNode::tool("echo", "echo"),
-    ))?;
-    let database = std::env::var("RUZA_DATABASE").unwrap_or_else(|_| "ruza.db".into());
-    let runtime = Arc::new(Runtime::open(database, registry).await?);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:4111").await?;
-    serve(listener, runtime, ServerConfig::default()).await?;
-    Ok(())
-}
-"#;
+/// The application's `main.rs`. `tests/template.rs` compiles it against this version of the SDK.
+const SOURCE: &str = include_str!("../template/main.rs");

@@ -37,7 +37,7 @@ cargo run --locked -p ruza --example crash_recovery
 ```
 
 > [!IMPORTANT]
-> Ruza is an alpha developer preview (`0.1.0-alpha.1`). APIs and the SQLite schema still change,
+> Ruza is an alpha developer preview (`0.1.0-alpha.2`). APIs and the SQLite schema still change,
 > and nothing has been battle-tested in production.
 > See [Status](#status) for what is verified and what is not.
 
@@ -70,7 +70,7 @@ is unavailable.
 
 ```toml
 [dependencies]
-ruza = "0.1.0-alpha.1"
+ruza = "0.1.0-alpha.2"
 ```
 
 Continue with [Building with the SDK](#building-with-the-sdk). The crates have optional features
@@ -83,8 +83,8 @@ The command serves the runtime over HTTP, creates application projects, and incl
 terminal agent. Cargo installs a pre-release only when you name its version:
 
 ```sh
-cargo install --locked ruza-cli --version 0.1.0-alpha.1                          # default features
-cargo install --locked ruza-cli --version 0.1.0-alpha.1 --features iroh,wasm     # add optional features
+cargo install --locked ruza-cli --version 0.1.0-alpha.2                          # default features
+cargo install --locked ruza-cli --version 0.1.0-alpha.2 --features iroh,wasm     # add optional features
 ```
 
 Prebuilt binaries for x86-64 Linux and Apple silicon Macs, with `iroh` and `wasm` included, are on
@@ -126,9 +126,9 @@ let run = runtime
     .await?;
 ```
 
-To start a new application, `ruza new my-app --sdk-path /path/to/ruza` creates a project that
-embeds the SDK and the `/v1` server, and `ruza dev --project my-app` rebuilds and restarts it on
-every change.
+To start a new application, `ruza new my-app` creates a project that embeds the SDK and the `/v1`
+server from crates.io, and `ruza dev --project my-app` runs it and restarts it on every change. Add
+`--sdk-path /path/to/ruza` to build against a local checkout instead.
 
 Every example below runs offline with scripted models:
 
@@ -165,6 +165,10 @@ Every example below runs offline with scripted models:
 - On `Runtime::open`, interrupted runs resume from their last commit. Tools that started without a
   stored result become `outcome_unknown`; settle them with `Runtime::resolve(run, call,
   Resolution::Completed { output } | Resolution::Failed { error })`.
+- Definition versions are immutable. The database remembers every tool, agent, and workflow version
+  it has seen, so change a prompt, model, or schema under a new version; otherwise `Runtime::open`
+  returns a conflict that names the definition. Keep the old version registered while its runs are
+  unfinished, and pick the one new runs use with `Registry::set_current_definition`.
 
 ### Tools and approvals
 
@@ -597,7 +601,7 @@ Every command:
 | `ruza models` | List the models a provider or custom `--base-url` endpoint exposes |
 | `ruza serve` | Serve the `/v1` HTTP and WebSocket API ([details](#running-a-server-ruza-serve)) |
 | `ruza mcp` | Serve workflows and non-interactive agents to an MCP client over stdio |
-| `ruza new PATH --sdk-path DIR` | Create an application project that embeds the SDK and server |
+| `ruza new PATH [--sdk-path DIR]` | Create an application project that embeds the SDK and server |
 | `ruza dev [--project DIR]` | Rebuild and restart that project whenever `src/` or `Cargo.toml` changes |
 | `ruza remote`, `sync`, `iroh-id`, `agent-binding` | iroh networking ([details](#peers-over-iroh)); needs the `iroh` feature |
 

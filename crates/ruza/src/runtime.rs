@@ -65,6 +65,13 @@ pub struct BudgetUsage {
     pub unknown_tokens: u64,
 }
 
+/// Stored versions are immutable: unfinished and past runs refer to them.
+fn changed_version(kind: &str, id: &str, version: &str) -> Error {
+    Error::Conflict(format!(
+        "{kind} `{id}` version `{version}` is stored in this database with different content; register the change under a new version"
+    ))
+}
+
 pub(crate) fn validate_budget_spec(spec: &crate::options::BudgetSpec) -> Result<()> {
     spec.validate()?;
     for limit in [
@@ -880,8 +887,10 @@ impl Runtime {
             {
                 let old: Value = decode(row.get(0))?;
                 if old != descriptor {
-                    return Err(Error::Conflict(
-                        "model source version content changed".into(),
+                    return Err(changed_version(
+                        "model source",
+                        &reference.id,
+                        &reference.version,
                     ));
                 }
             } else {
@@ -929,9 +938,13 @@ impl Runtime {
             {
                 let old: Value = decode(row.get(0))?;
                 if normalize_definition_snapshot(old)? != normalize_definition_snapshot(value)? {
-                    return Err(Error::Conflict(
-                        "registered definition version content changed".into(),
-                    ));
+                    let kind = match reference.kind {
+                        crate::DefinitionKind::Tool => "tool",
+                        crate::DefinitionKind::Agent => "agent",
+                        crate::DefinitionKind::Workflow => "workflow",
+                        crate::DefinitionKind::Scorer => "scorer",
+                    };
+                    return Err(changed_version(kind, &reference.id, &reference.version));
                 }
             } else {
                 sqlx::query("INSERT INTO registered_definitions(kind,id,version,data,created_at) VALUES (?,?,?,?,?)").bind(kind).bind(&reference.id).bind(&reference.version).bind(encode(&value)?).bind(now()).execute(&mut *tx).await?;
@@ -1180,8 +1193,10 @@ impl Runtime {
                 .await?;
         if let Some(stored) = stored {
             if decode::<Value>(&stored)? != descriptor {
-                return Err(Error::Conflict(
-                    "model source version content changed".into(),
+                return Err(changed_version(
+                    "model source",
+                    &reference.id,
+                    &reference.version,
                 ));
             }
         } else {

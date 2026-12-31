@@ -363,7 +363,7 @@ async fn changed_authorization_or_tool_version_cannot_release_a_persisted_write(
                 runtime.shutdown(Duration::from_secs(5)).await.unwrap();
             }
             Err(error) => assert!(
-                matches!(&error, ruza::Error::Conflict(message) if message.contains("definition version content changed")),
+                matches!(&error, ruza::Error::Conflict(message) if message.contains("register the change under a new version")),
                 "unexpected reopen failure: {error:?}"
             ),
         }
