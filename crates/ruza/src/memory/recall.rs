@@ -82,6 +82,8 @@ pub(crate) struct PreparedSemanticRecall {
     policy: SemanticRecallPolicy,
     model_id: String,
     vector: Vec<f64>,
+    /// The result for this scope, when it was ranked ahead of the write transaction.
+    ranked: Option<(MemoryScope, SemanticRecallSnapshot)>,
 }
 
 pub(super) fn normalized(vector: &[f64]) -> Result<Vec<f64>> {
@@ -125,28 +127,72 @@ pub(crate) async fn prepare_semantic_recall(
         policy: policy.clone(),
         model_id,
         vector,
+        ranked: None,
     })
 }
 
-/// Reads exact versions and candidates inside the admission transaction; callers commit results atomically with the run.
+impl PreparedSemanticRecall {
+    fn scope(&self, thread: &Thread) -> MemoryScope {
+        MemoryScope {
+            resource_id: thread.resource_id.clone(),
+            thread_id: match self.policy.target {
+                WorkingMemoryTarget::Thread => Some(thread.id.clone()),
+                WorkingMemoryTarget::Resource => None,
+            },
+        }
+    }
+
+    /// Ranks the chunks before the write lock is taken, so that a large document does not hold up
+    /// other runs. A stored document version never changes, so the result stays right once every
+    /// source was found; anything else is left to `recall_in_tx`, which also reports the errors.
+    pub(crate) async fn rank_ahead(&mut self, runtime: &crate::Runtime, thread: &crate::ThreadId) {
+        let ranked = async {
+            let mut db = runtime.inner.pool.acquire().await?;
+            let raw: Option<String> = sqlx::query_scalar("SELECT data FROM threads WHERE id=?")
+                .bind(thread)
+                .fetch_optional(&mut *db)
+                .await?;
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            let scope = self.scope(&crate::runtime::decode(&raw)?);
+            let (snapshot, complete) = rank(&mut db, &scope, self).await?;
+            Ok::<_, Error>(complete.then_some((scope, snapshot)))
+        };
+        self.ranked = ranked.await.unwrap_or_default();
+    }
+}
+
+/// Runs inside the admission transaction; callers commit results atomically with the run.
 /// Returns empty hits when the source is absent in the current scope; missing versions, model mismatches, or limit overflows are rejected explicitly.
 pub(crate) async fn recall_in_tx(
     db: &mut sqlx::SqliteConnection,
     thread: &Thread,
     prepared: &PreparedSemanticRecall,
 ) -> Result<SemanticRecallSnapshot> {
-    let scope = MemoryScope {
-        resource_id: thread.resource_id.clone(),
-        thread_id: match prepared.policy.target {
-            WorkingMemoryTarget::Thread => Some(thread.id.clone()),
-            WorkingMemoryTarget::Resource => None,
-        },
-    };
+    let scope = prepared.scope(thread);
+    if let Some((ranked, snapshot)) = &prepared.ranked
+        && *ranked == scope
+    {
+        return Ok(snapshot.clone());
+    }
+    Ok(rank(db, &scope, prepared).await?.0)
+}
+
+/// Also tells whether every source was found.
+async fn rank(
+    db: &mut sqlx::SqliteConnection,
+    scope: &MemoryScope,
+    prepared: &PreparedSemanticRecall,
+) -> Result<(SemanticRecallSnapshot, bool)> {
     let (kind, id) = match &scope.thread_id {
         Some(id) => ("thread", id.as_str()),
         None => ("resource", scope.resource_id.as_str()),
     };
+    let vector = crate::retrieval::encode_vector(&prepared.vector)?;
     let mut candidates = Vec::new();
+    let mut total = 0;
+    let mut complete = true;
     for source in &prepared.policy.sources {
         let document = sqlx::query("SELECT model,dimensions,mode,deleted,metadata FROM retrieval_documents WHERE scope_kind=? AND scope_id=? AND source_id=? AND version=?")
             .bind(kind).bind(id).bind(&source.source_id).bind(source.version as i64)
@@ -159,6 +205,7 @@ pub(crate) async fn recall_in_tx(
                     "recall document version does not exist".into(),
                 ));
             }
+            complete = false;
             continue;
         };
         if document.get::<i64, _>(3) != 0 {
@@ -175,28 +222,34 @@ pub(crate) async fn recall_in_tx(
             ));
         }
         let metadata = serde_json::from_str::<crate::retrieval::DocumentMetadata>(document.get(4))?;
-        let rows = sqlx::query("SELECT chunk_index,text,embedding FROM retrieval_chunks WHERE scope_kind=? AND scope_id=? AND source_id=? AND version=? ORDER BY chunk_index LIMIT ?")
+        let (chunks, corrupted): (i64, i64) = sqlx::query_as("SELECT count(*),count(CASE WHEN length(embedding) IS NOT ? THEN 1 END) FROM retrieval_chunks WHERE scope_kind=? AND scope_id=? AND source_id=? AND version=?")
+            .bind(vector.len() as i64)
             .bind(kind).bind(id).bind(&source.source_id).bind(source.version as i64)
-            .bind((MAX_CANDIDATES - candidates.len() + 1) as i64)
-            .fetch_all(&mut *db).await?;
-        if candidates.len() + rows.len() > MAX_CANDIDATES {
+            .fetch_one(&mut *db).await?;
+        total += chunks as usize;
+        if total > MAX_CANDIDATES {
             return Err(Error::Invalid(
                 "auto-recall candidates cannot exceed 10000 chunks".into(),
             ));
         }
+        if corrupted > 0 {
+            return Err(Error::Conflict(
+                "recall document vector dimensions are corrupted".into(),
+            ));
+        }
+        // Scored inside SQLite, so only the chunks that can still be chosen are read into memory.
+        let rows = sqlx::query("SELECT chunk_index,text,1.0-vec_distance_cosine(embedding,?) AS score FROM retrieval_chunks WHERE scope_kind=? AND scope_id=? AND source_id=? AND version=? ORDER BY score DESC,chunk_index LIMIT ?")
+            .bind(&vector)
+            .bind(kind).bind(id).bind(&source.source_id).bind(source.version as i64)
+            .bind(prepared.policy.top_k as i64)
+            .fetch_all(&mut *db).await?;
         for row in rows {
-            let vector: Vec<f64> = crate::retrieval::decode_vector(row.get(2))?;
-            if vector.len() != prepared.vector.len() {
+            let score: f64 = row.try_get(2).unwrap_or(f64::NAN);
+            if !score.is_finite() {
                 return Err(Error::Conflict(
-                    "recall document vector dimensions are corrupted".into(),
+                    "recall document vector values are corrupted".into(),
                 ));
             }
-            let vector = normalized(&vector)?;
-            let score: f64 = vector
-                .iter()
-                .zip(&prepared.vector)
-                .map(|(a, b)| a * b)
-                .sum();
             candidates.push((
                 score,
                 RetrievalSnapshot {
@@ -230,11 +283,12 @@ pub(crate) async fn recall_in_tx(
         remaining -= chars;
         hits.push(hit);
     }
-    Ok(SemanticRecallSnapshot {
+    let snapshot = SemanticRecallSnapshot {
         policy: prepared.policy.clone(),
         model_id: prepared.model_id.clone(),
         hits,
-    })
+    };
+    Ok((snapshot, complete))
 }
 
 #[cfg(test)]
@@ -352,6 +406,81 @@ mod tests {
             serde_json::from_str::<SemanticRecallSnapshot>(&encoded).unwrap(),
             snapshot
         );
+    }
+
+    #[tokio::test]
+    async fn a_result_ranked_ahead_is_used_only_when_it_cannot_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open(dir.path().join("db.sqlite"), Registry::new())
+            .await
+            .unwrap();
+        let thread = runtime.create_thread(None, None).await.unwrap();
+        let other = runtime
+            .create_thread(None, Some("bob".into()))
+            .await
+            .unwrap();
+        let scope = MemoryScope {
+            resource_id: thread.resource_id.clone(),
+            thread_id: None,
+        };
+        let ingest = |source: &'static str, text: &'static str| {
+            let (runtime, scope) = (runtime.clone(), scope.clone());
+            async move {
+                runtime
+                    .ingest_text(&scope, source, text, 100, &Embedding)
+                    .await
+                    .unwrap()
+            }
+        };
+        ingest("profile", "猫喜欢睡觉").await;
+        let recall = async |prepared: &PreparedSemanticRecall, thread: &Thread| {
+            let mut tx = runtime.write_tx().await.unwrap();
+            recall_in_tx(tx.db(), thread, prepared).await
+        };
+
+        let mut prepared =
+            prepare_semantic_recall(&policy(WorkingMemoryTarget::Resource), &Embedding, "猫")
+                .await
+                .unwrap();
+        let expected = recall(&prepared, &thread).await.unwrap();
+        assert_eq!(expected.hits.len(), 1);
+        prepared.rank_ahead(&runtime, &thread.id).await;
+        assert!(prepared.ranked.is_some());
+        // The policy names version 1, which neither a new version nor a deletion touches.
+        ingest("profile", "new version content").await;
+        runtime.delete_document(&scope, "profile").await.unwrap();
+        assert_eq!(recall(&prepared, &thread).await.unwrap(), expected);
+        assert!(recall(&prepared, &other).await.unwrap().hits.is_empty());
+
+        // A source that is still missing may appear before the run is admitted.
+        let mut both = policy(WorkingMemoryTarget::Resource);
+        both.top_k = 2;
+        both.sources.push(SemanticRecallSource {
+            source_id: "later".into(),
+            version: 1,
+        });
+        let mut prepared = prepare_semantic_recall(&both, &Embedding, "猫")
+            .await
+            .unwrap();
+        prepared.rank_ahead(&runtime, &thread.id).await;
+        assert!(prepared.ranked.is_none());
+        ingest("later", "猫 added later").await;
+        let hits = recall(&prepared, &thread).await.unwrap().hits;
+        // Equally close chunks are ordered by source.
+        let sources: Vec<_> = hits.iter().map(|h| &h.reference.source_id).collect();
+        assert_eq!(sources, ["later", "profile"]);
+
+        // Errors are reported by the admission transaction.
+        sqlx::query("UPDATE retrieval_chunks SET embedding=x'00000000' WHERE source_id='later'")
+            .execute(&runtime.inner.pool)
+            .await
+            .unwrap();
+        prepared.rank_ahead(&runtime, &thread.id).await;
+        assert!(prepared.ranked.is_none());
+        assert!(matches!(
+            recall(&prepared, &thread).await,
+            Err(Error::Conflict(_))
+        ));
     }
 
     #[tokio::test]

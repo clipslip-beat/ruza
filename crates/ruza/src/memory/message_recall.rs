@@ -88,9 +88,9 @@ pub(crate) async fn prepare_run_recall(
     };
     let doc_fut = async {
         if let Some((policy, embedder)) = runtime.inner.registry.semantic_recall() {
-            Ok::<_, Error>(Some(
-                recall::prepare_semantic_recall(policy, embedder, &query).await?,
-            ))
+            let mut prepared = recall::prepare_semantic_recall(policy, embedder, &query).await?;
+            prepared.rank_ahead(runtime, &request.thread_id).await;
+            Ok::<_, Error>(Some(prepared))
         } else {
             Ok(None)
         }
