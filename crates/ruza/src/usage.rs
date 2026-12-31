@@ -103,7 +103,7 @@ pub struct ModelUsage {
 #[non_exhaustive]
 pub struct RunUsageEntry {
     pub run_id: crate::RunId,
-    /// The run that delegated or started this one, or whose input this one reviewed; `None` for
+    /// The run that delegated or started this one, or that it reviewed or summarized; `None` for
     /// the requested run.
     pub parent_run_id: Option<crate::RunId>,
     #[serde(flatten)]
@@ -116,7 +116,7 @@ pub struct RunUsageEntry {
 pub struct RunUsage {
     pub run_id: crate::RunId,
     /// The requested run together with its delegated and background runs, at any depth, and the
-    /// model reviews of their inputs.
+    /// model runs that reviewed their inputs or summarized their steps.
     pub total: UsageTotals,
     /// `total` split by the model that answered, in order of first use.
     pub models: Vec<ModelUsage>,
@@ -130,7 +130,7 @@ impl Runtime {
     /// Sums the tokens and cost of a run and of the runs it started on this machine.
     ///
     /// Works at any time, also while the run is active and for runs without a budget. Background
-    /// work that belongs to the thread, such as conversation summaries, is not included.
+    /// work that belongs to the thread, such as summaries of finished runs, is not included.
     pub async fn get_run_usage(&self, run_id: &crate::RunId) -> Result<RunUsage> {
         // One read transaction, so that parents and children come from the same moment.
         let mut tx = self.inner.pool.begin().await?;
@@ -188,14 +188,14 @@ impl Runtime {
                 .fetch_all(&mut *tx)
                 .await?,
             );
-            // The sorted index on request IDs holds all reviews of this run between two bounds.
-            let reviews = crate::agent::input_review::request_prefix(&id);
+            // The sorted index on request IDs holds all helpers of this run between two bounds.
+            let helpers = crate::agent::helper::request_prefix(&id);
             children.extend(
                 sqlx::query_scalar::<_, crate::RunId>(
                     "SELECT id FROM runs WHERE request_id>=? AND request_id<? ORDER BY rowid",
                 )
-                .bind(&reviews)
-                .bind(format!("{reviews}~"))
+                .bind(&helpers)
+                .bind(format!("{helpers}~"))
                 .fetch_all(&mut *tx)
                 .await?,
             );

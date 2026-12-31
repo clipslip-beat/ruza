@@ -465,8 +465,8 @@ pub(crate) enum AdmissionOrigin<'a> {
     Inbox {
         inbox_id: &'a str,
     },
-    /// A model review of another run's input; it spends from that run's budget.
-    InputReview {
+    /// A hidden model run that serves another run and spends from its budget.
+    Helper {
         parent_run_id: &'a crate::RunId,
     },
     ObservationJob,
@@ -2292,7 +2292,7 @@ impl Runtime {
         let mut durable_request = serde_json::to_value(&request)?;
         let internal_observation = matches!(
             origin,
-            AdmissionOrigin::ObservationJob | AdmissionOrigin::InputReview { .. }
+            AdmissionOrigin::ObservationJob | AdmissionOrigin::Helper { .. }
         );
         if internal_observation
             != (request.target.kind == TargetKind::Agent
@@ -2317,7 +2317,7 @@ impl Runtime {
                 AdmissionOrigin::Delegation { .. }
                 | AdmissionOrigin::Direct
                 | AdmissionOrigin::Inbox { .. }
-                | AdmissionOrigin::InputReview { .. }
+                | AdmissionOrigin::Helper { .. }
                 | AdmissionOrigin::ObservationJob
                 | AdmissionOrigin::DirectTool { .. } => (None, None, None, None),
                 AdmissionOrigin::Preview { agent_id, request } => {
@@ -2986,7 +2986,7 @@ impl Runtime {
                 origin,
                 AdmissionOrigin::Judge { .. }
                     | AdmissionOrigin::ExperimentCase { .. }
-                    | AdmissionOrigin::InputReview { .. }
+                    | AdmissionOrigin::Helper { .. }
                     | AdmissionOrigin::ObservationJob
                     | AdmissionOrigin::DirectTool { .. }
             ) && (self.inner.registry.semantic_recall().is_some()
@@ -3082,7 +3082,7 @@ impl Runtime {
                         other => other,
                     })?;
             }
-            if let AdmissionOrigin::InputReview { parent_run_id } = origin {
+            if let AdmissionOrigin::Helper { parent_run_id } = origin {
                 join_budget_in_tx(&mut tx, &run.id, parent_run_id).await?;
             }
             if let Some(task_id) = task_id {

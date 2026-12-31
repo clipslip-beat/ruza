@@ -15,10 +15,12 @@ mod activity;
 mod background;
 mod delegation;
 mod guardrail;
+pub(crate) mod helper;
 pub(crate) mod input_review;
 mod memory;
 pub(crate) mod response_cache;
 pub(crate) mod selection;
+pub(crate) mod step_summary;
 pub(crate) use delegation::CallKind;
 use delegation::delegate_input_schema;
 use guardrail::{GuardrailState, ReviewPhase, ReviewState};
@@ -3121,6 +3123,7 @@ impl crate::Runtime {
                     // Fit the request into the token budget once, when its effective form is first
                     // built; the result is persisted with the attempt so recovery sends the same request.
                     let mut context_report = None;
+                    let mut summary_job = None;
                     if fresh_effective && let Some(budget) = agent.context_budget {
                         let reported = state
                             .completion_calls()
@@ -3129,6 +3132,14 @@ impl crate::Runtime {
                         let history_len = state.input_chat_history().len();
                         let mut context = state.context.take().unwrap_or_default();
                         context.calibrate(reported);
+                        self.collect_step_summary(run_id, node_id, &mut context.summaries)
+                            .await?;
+                        let summarizer = self
+                            .inner
+                            .registry
+                            .conversation_compaction()
+                            .filter(|config| config.summarize_runs);
+                        let summary_input = summarizer.map(|config| config.max_input_tokens);
                         let step = state
                             .step
                             .as_mut()
@@ -3146,7 +3157,7 @@ impl crate::Runtime {
                             .iter()
                             .map(|document| document.text.clone())
                             .collect::<Vec<_>>();
-                        let (instructions, messages, context, report) =
+                        let (instructions, messages, context, report, job) =
                             tokio::task::spawn_blocking(move || {
                                 let fixed = crate::context::count_tokens(&instructions)
                                     + tool_defs
@@ -3161,6 +3172,7 @@ impl crate::Runtime {
                                         .iter()
                                         .map(|text| crate::context::count_tokens(text))
                                         .sum::<u64>();
+                                let untrimmed = summary_input.map(|_| messages.clone());
                                 let report = crate::context::fit(
                                     &mut instructions,
                                     &mut messages,
@@ -3169,13 +3181,29 @@ impl crate::Runtime {
                                     &budget,
                                     &mut context,
                                 );
-                                (instructions, messages, context, report)
+                                let job = match (&report, summary_input, untrimmed) {
+                                    (Ok(report), Some(max_input_tokens), Some(untrimmed)) => {
+                                        step_summary::plan(
+                                            &untrimmed,
+                                            history_len,
+                                            report.untrimmed_tokens,
+                                            &budget,
+                                            max_input_tokens,
+                                            &mut context.summaries,
+                                        )
+                                    }
+                                    _ => None,
+                                };
+                                (instructions, messages, context, report, job)
                             })
                             .await
                             .map_err(|_| Error::Internal("context fitting task failed".into()))?;
                         let report = report?;
                         effective.instructions = instructions;
                         effective.messages = messages;
+                        summary_job = summarizer
+                            .zip(job)
+                            .map(|(config, job)| (config, context.summaries.failures, job));
                         state.context = Some(context);
                         context_report = Some(report);
                     }
@@ -3227,6 +3255,10 @@ impl crate::Runtime {
                     let model_key = format!("model:{node_id}");
                     let model_context = self.begin_model(&model_key);
                     drop(guard);
+                    if let Some((config, failures, job)) = summary_job {
+                        self.start_step_summary(run_id, node_id, failures, config, job)
+                            .await;
+                    }
                     let model_wait = wait_model(
                         &self.inner.shutdown,
                         std::time::Duration::from_millis(agent.model_settings.timeout.step_ms),

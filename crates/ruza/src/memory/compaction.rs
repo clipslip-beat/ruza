@@ -23,7 +23,7 @@ use sqlx::{Row, SqliteConnection};
 /// Role of summary messages in thread history.
 pub const SUMMARY_ROLE: &str = "summary";
 /// Internal agent that writes summaries; the shared prefix hides it from catalogs and direct runs.
-const AGENT_ID: &str = "__ruza_observation_compactor";
+pub(crate) const AGENT_ID: &str = "__ruza_observation_compactor";
 const JOB_KIND: &str = "compaction";
 const JOB_THREAD_PREFIX: &str = "obsjob:compact:";
 /// Text that introduces a summary in model requests.
@@ -51,6 +51,11 @@ pub struct ConversationCompactionConfig {
     /// Upper bound for the length of one summary.
     #[serde(default = "default_max_summary_tokens")]
     pub max_summary_tokens: u64,
+    /// Also summarize the oldest steps of a run while it goes on, once it comes close to its
+    /// agent's [`ContextBudget`](crate::ContextBudget). Tool calls and their output are then sent to
+    /// the model as well.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summarize_runs: bool,
 }
 
 fn default_compact_at_tokens() -> u64 {
@@ -75,6 +80,7 @@ impl ConversationCompactionConfig {
             keep_recent_messages: default_keep_recent_messages(),
             max_input_tokens: default_max_input_tokens(),
             max_summary_tokens: default_max_summary_tokens(),
+            summarize_runs: false,
         }
     }
 
@@ -87,6 +93,12 @@ impl ConversationCompactionConfig {
     /// Sets how many recent messages stay verbatim.
     pub fn with_keep_recent_messages(mut self, messages: usize) -> Self {
         self.keep_recent_messages = messages;
+        self
+    }
+
+    /// Whether runs that come close to their context budget get their oldest steps summarized.
+    pub fn with_summarize_runs(mut self, summarize_runs: bool) -> Self {
+        self.summarize_runs = summarize_runs;
         self
     }
 
@@ -452,6 +464,13 @@ pub(crate) async fn insert_job_thread(
     Ok(())
 }
 
+/// The summary that a successful run of the internal agent wrote.
+pub(crate) fn written_summary(run: &Run) -> Option<String> {
+    let output = run.completed_output()?;
+    let summary = output["summary"].as_str()?.trim();
+    (!summary.is_empty()).then(|| summary.to_owned())
+}
+
 async fn drive(runtime: &Runtime, key: &str, data: &str) -> Result<Option<CompactionOutcome>> {
     let job: Job = crate::runtime::decode(data)?;
     let Some(run) = run_job_agent(
@@ -466,15 +485,8 @@ async fn drive(runtime: &Runtime, key: &str, data: &str) -> Result<Option<Compac
     else {
         return Ok(None);
     };
-    let summary = run
-        .output
-        .as_ref()
-        .and_then(|output| output.get("summary"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|summary| !summary.is_empty())
-        .ok_or_else(|| Error::Invalid("compaction model returned no summary".into()))?
-        .to_owned();
+    let summary = written_summary(&run)
+        .ok_or_else(|| Error::Invalid("compaction model returned no summary".into()))?;
     let mut tx = runtime.write_tx().await?;
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM thread_jobs WHERE id=?")
         .bind(key)

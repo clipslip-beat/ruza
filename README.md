@@ -283,6 +283,11 @@ runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into
   it, so every message reaches the model exactly once. Jobs run in the background, survive
   restarts, and are discarded if another summary landed first. `Runtime::compact_thread` (or
   `POST /v1/threads/{id}/compact`) summarizes on demand.
+- **Summaries within a run.** With `.with_summarize_runs(true)`, the same model also summarizes the
+  oldest tool calls of a long run, output included, when the run comes close to its
+  `ContextBudget`. It works in the background, and the summary replaces those calls once the budget
+  needs the room; until it is ready, older output is elided as above. Its tokens and cost count
+  toward the run's usage and budget.
 
 ### Workflows
 

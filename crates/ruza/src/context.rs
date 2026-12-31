@@ -9,7 +9,7 @@
 //! was sent. Elision is monotonic: once older tool output is elided it stays elided for the rest of
 //! the run, which keeps the request prefix stable between steps for provider prompt caching.
 
-use crate::{Error, Result};
+use crate::{Error, Result, agent::step_summary::StepSummaries};
 use rig_core::completion::message::{
     AssistantContent, Message, Text, ToolResultContent, UserContent,
 };
@@ -87,7 +87,7 @@ impl ContextBudget {
         Ok(())
     }
 
-    fn threshold(&self, percent: u8) -> u64 {
+    pub(crate) fn threshold(&self, percent: u8) -> u64 {
         self.max_input_tokens.saturating_mul(u64::from(percent)) / 100
     }
 }
@@ -207,6 +207,8 @@ pub(crate) struct ContextState {
     /// Complete tool exchanges after the run's prompt that are left out, oldest first.
     #[serde(default)]
     pub dropped_exchanges: usize,
+    #[serde(default, skip_serializing_if = "StepSummaries::is_empty")]
+    pub summaries: StepSummaries,
     /// Calibrated estimate of the last request, kept to compare with the provider's report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_estimate: Option<u64>,
@@ -241,12 +243,17 @@ pub(crate) struct FitReport {
     pub max_input_tokens: u64,
     pub elided_tool_results: usize,
     pub dropped_messages: usize,
+    pub summarized_messages: usize,
+    /// The estimate before this request was trimmed any further than the one before it.
+    #[serde(skip)]
+    pub untrimmed_tokens: u64,
 }
 
 /// Rewrites `messages` (the full request history ending with the current prompt) to fit `budget`.
 ///
 /// `history_len` is the number of earlier conversation messages that precede the run's prompt.
-/// `fixed_tokens` covers the instructions, tool definitions and static context.
+/// `fixed_tokens` covers the instructions, tool definitions and static context. A finished summary
+/// of the oldest tool exchanges takes their place before anything else is cut.
 pub(crate) fn fit(
     instructions: &mut String,
     messages: &mut Vec<Arc<Message>>,
@@ -262,36 +269,53 @@ pub(crate) fn fit(
     }
     let history_len = history_len.min(original_len - 1);
     let mut sizes: Vec<u64> = messages.iter().map(|m| message_tokens(m)).collect();
-    let protected_from = original_len
-        .saturating_sub(PROTECTED_TAIL_MESSAGES)
-        .max(history_len + 1);
+    let protected_from = protected_from(original_len, history_len);
 
     // Replay elision decided in earlier steps before measuring, so the trimmed prefix is stable.
-    let mut elided = 0usize;
+    let mut elided = Vec::new();
     for index in 0..state.elided_before.min(protected_from) {
         if let Some(saved) = elide_tool_results(&mut messages[index]) {
             sizes[index] = sizes[index].saturating_sub(saved);
-            elided += 1;
+            elided.push(index);
         }
     }
     let scale = state.scale_milli.unwrap_or(1000);
-    let estimate = |sizes: &[u64], skip: &dyn Fn(usize) -> bool| {
+    let dropped_before = |state: &ContextState| {
+        let history_start = state.dropped_history.min(history_len);
+        let exchange_end = history_len + 1 + state.dropped_exchanges * 2;
+        move |index: usize| index < history_start || (index > history_len && index < exchange_end)
+    };
+    let estimate = |sizes: &[u64], state: &ContextState| {
+        let skip = dropped_before(state);
         let body: u64 = sizes
             .iter()
             .enumerate()
             .filter(|(index, _)| !skip(*index))
             .map(|(_, size)| size)
             .sum();
-        (body + fixed_tokens).saturating_mul(scale) / 1000
+        let summary = state
+            .summaries
+            .used
+            .as_ref()
+            .map_or(0, |used| used.tokens());
+        (body + summary + fixed_tokens).saturating_mul(scale) / 1000
     };
-    let dropped_before = |state: &ContextState| {
-        let history_start = state.dropped_history.min(history_len);
-        let exchange_end = history_len + 1 + state.dropped_exchanges * 2;
-        move |index: usize| index < history_start || (index > history_len && index < exchange_end)
-    };
-    let mut current = estimate(&sizes, &dropped_before(state));
+    let mut current = estimate(&sizes, state);
+    let untrimmed_tokens = current;
     let compact_at = budget.threshold(budget.compact_at_percent);
     let target = budget.threshold(budget.target_percent);
+
+    // Use a finished summary when room is needed, or to bring back what was cut without it.
+    let covered = state.summaries.covered();
+    let cut =
+        state.dropped_exchanges > covered || state.elided_before > history_len + 1 + covered * 2;
+    if (current > compact_at || cut)
+        && let Some(ready) = state.summaries.ready.take()
+    {
+        state.dropped_exchanges = state.dropped_exchanges.max(ready.exchanges);
+        state.summaries.used = Some(ready);
+        current = estimate(&sizes, state);
+    }
 
     // Elide older tool output, oldest first, until the target is reached.
     if current > compact_at {
@@ -299,8 +323,8 @@ pub(crate) fn fit(
         while index < protected_from && current > target {
             if let Some(saved) = elide_tool_results(&mut messages[index]) {
                 sizes[index] = sizes[index].saturating_sub(saved);
-                elided += 1;
-                current = estimate(&sizes, &dropped_before(state));
+                elided.push(index);
+                current = estimate(&sizes, state);
             }
             index += 1;
             state.elided_before = state.elided_before.max(index);
@@ -311,7 +335,7 @@ pub(crate) fn fit(
     let hard = budget.max_input_tokens;
     while current > hard && state.dropped_history < history_len {
         state.dropped_history = next_history_cut(messages, history_len, state.dropped_history);
-        current = estimate(&sizes, &dropped_before(state));
+        current = estimate(&sizes, state);
     }
     while current > hard
         && exchange_droppable(
@@ -322,22 +346,32 @@ pub(crate) fn fit(
         )
     {
         state.dropped_exchanges += 1;
-        current = estimate(&sizes, &dropped_before(state));
+        current = estimate(&sizes, state);
+    }
+    if current > hard && state.summaries.used.take().is_some() {
+        current = estimate(&sizes, state);
     }
     if current > hard {
         return Err(Error::ContextBudgetExceeded);
     }
 
     let skip = dropped_before(state);
-    let dropped = (0..original_len).filter(|index| skip(*index)).count();
+    let left_out = (0..original_len).filter(|index| skip(*index)).count();
+    let summarized = state.summaries.covered() * 2;
+    let dropped = left_out - summarized;
+    if left_out > 0 {
+        for (index, message) in std::mem::take(messages).into_iter().enumerate() {
+            if !skip(index) {
+                messages.push(message);
+            }
+            if index == history_len
+                && let Some(summary) = &state.summaries.used
+            {
+                messages.extend(summary.messages());
+            }
+        }
+    }
     if dropped > 0 {
-        let kept: Vec<Arc<Message>> = messages
-            .drain(..)
-            .enumerate()
-            .filter(|(index, _)| !skip(*index))
-            .map(|(_, message)| message)
-            .collect();
-        *messages = kept;
         instructions.push_str(&format!(
             "\n\nNote: {dropped} earlier messages of this conversation were left out to fit the model's context window."
         ));
@@ -347,8 +381,10 @@ pub(crate) fn fit(
     Ok(FitReport {
         estimated_input_tokens: current,
         max_input_tokens: hard,
-        elided_tool_results: elided,
+        elided_tool_results: elided.iter().filter(|index| !skip(**index)).count(),
         dropped_messages: dropped,
+        summarized_messages: summarized,
+        untrimmed_tokens,
     })
 }
 
@@ -393,8 +429,15 @@ fn next_history_cut(messages: &[Arc<Message>], history_len: usize, from: usize) 
         .unwrap_or(history_len)
 }
 
+/// Index of the first message that is never elided, dropped or summarized.
+pub(crate) fn protected_from(message_count: usize, history_len: usize) -> usize {
+    message_count
+        .saturating_sub(PROTECTED_TAIL_MESSAGES)
+        .max(history_len + 1)
+}
+
 /// Whether the next tool exchange (assistant turn plus its tool results) can be left out.
-fn exchange_droppable(
+pub(crate) fn exchange_droppable(
     messages: &[Arc<Message>],
     history_len: usize,
     dropped: usize,
@@ -411,6 +454,7 @@ fn exchange_droppable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::step_summary::{self, StepSummary};
     use rig_core::completion::message::{
         AssistantMessage, CallId, ToolCall, ToolFunction, ToolName,
     };
@@ -533,6 +577,127 @@ mod tests {
         assert!(messages.iter().any(|m| matches!(&**m, Message::User { content }
             if matches!(content.first(), Some(UserContent::Text(t)) if t.text == "now the real task"))));
         assert!(is_plain_user(&messages[0]));
+    }
+
+    fn ready(exchanges: usize, text: String) -> ContextState {
+        let mut state = ContextState::default();
+        state.summaries.ready = Some(StepSummary { exchanges, text });
+        state
+    }
+
+    #[test]
+    fn a_summary_waits_until_room_is_needed_and_then_stays() {
+        let mut messages = vec![Arc::new(Message::user("fix the bug"))];
+        for i in 0..4 {
+            messages.extend(tool_round(&format!("call{i}"), &long_text(600)));
+        }
+        let budget = ContextBudget::new(4_000);
+        let mut state = ready(2, "read two files".into());
+        let mut run = |messages: &[Arc<Message>], budget: &ContextBudget| {
+            let mut request = messages.to_vec();
+            let mut instructions = String::new();
+            let report = fit(&mut instructions, &mut request, 0, 0, budget, &mut state).unwrap();
+            assert_eq!(instructions, "", "nothing was left out");
+            (request, report)
+        };
+        let (request, report) = run(&messages, &ContextBudget::new(40_000));
+        assert_eq!((request.len(), report.summarized_messages), (9, 0));
+
+        let (request, report) = run(&messages, &budget);
+        assert_eq!(report.summarized_messages, 4);
+        assert_eq!(report.elided_tool_results, 0);
+        // The prompt, the summary, and the two exchanges it does not cover.
+        assert_eq!(request.len(), 1 + 2 + 4);
+        assert!(
+            serde_json::to_string(&request[1])
+                .unwrap()
+                .contains("read two files")
+        );
+        assert_eq!(request[3..], messages[5..]);
+
+        messages.extend(tool_round("call4", "short"));
+        let (next, _) = run(&messages, &budget);
+        assert_eq!(next[..request.len()], request[..], "the prefix is stable");
+    }
+
+    #[test]
+    fn a_late_summary_brings_back_what_was_cut() {
+        let mut messages = vec![Arc::new(Message::user("fix the bug"))];
+        for i in 0..5 {
+            messages.extend(tool_round(&format!("call{i}"), &long_text(600)));
+        }
+        let budget = ContextBudget::new(4_000);
+        let mut state = ContextState::default();
+        let run = |state: &mut ContextState| {
+            fit(
+                &mut String::new(),
+                &mut messages.clone(),
+                0,
+                0,
+                &budget,
+                state,
+            )
+            .unwrap()
+        };
+        assert!(run(&mut state).elided_tool_results > 0);
+        state.summaries = ready(3, "read three files".into()).summaries;
+        let report = run(&mut state);
+        assert_eq!(
+            (report.summarized_messages, report.elided_tool_results),
+            (6, 0)
+        );
+    }
+
+    #[test]
+    fn a_summary_that_does_not_fit_is_left_out() {
+        let mut messages = vec![Arc::new(Message::user("fix the bug"))];
+        for i in 0..4 {
+            messages.extend(tool_round(&format!("call{i}"), &long_text(200)));
+        }
+        let mut state = ready(2, long_text(1_000));
+        let mut instructions = String::new();
+        let budget = ContextBudget::new(1_500);
+        let report = fit(&mut instructions, &mut messages, 0, 0, &budget, &mut state).unwrap();
+        assert_eq!(
+            (report.summarized_messages, report.dropped_messages),
+            (0, 4)
+        );
+        assert!(instructions.contains("4 earlier messages"));
+        assert_eq!(state.summaries, StepSummaries::default());
+    }
+
+    #[test]
+    fn a_summary_is_planned_only_when_it_is_worth_it() {
+        let mut messages = vec![Arc::new(Message::user("fix the bug"))];
+        for i in 0..6 {
+            messages.extend(tool_round(&format!("call{i}"), &long_text(300)));
+        }
+        let budget = ContextBudget::new(8_000);
+        let plan = |estimate: u64, max_input: u64, state: &mut StepSummaries| {
+            step_summary::plan(&messages, 0, estimate, &budget, max_input, state).is_some()
+        };
+        let mut state = StepSummaries::default();
+        assert!(
+            !plan(5_200, 10_000, &mut state),
+            "still far from the budget"
+        );
+        assert!(plan(5_201, 10_000, &mut state));
+        assert_eq!(state.pending, Some(4), "all but the protected exchanges");
+        assert!(!plan(8_000, 10_000, &mut state), "one at a time");
+
+        let mut capped = StepSummaries::default();
+        assert!(plan(8_000, 1_000, &mut capped));
+        assert_eq!(capped.pending, Some(1), "as many as its model may read");
+
+        // Only one more exchange than the summary in use covers, which would free too little.
+        let mut state = ready(3, "read three files".into()).summaries;
+        state.used = state.ready.take();
+        assert!(!plan(8_000, 10_000, &mut state));
+        let mut failing = StepSummaries {
+            failures: 2,
+            ..Default::default()
+        };
+        assert!(!plan(8_000, 10_000, &mut failing));
     }
 
     #[test]

@@ -192,6 +192,7 @@ runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into
 - **单次请求预算。** 可在 `AgentDefinition::with_context_budget` 或 `AgentConfig` 的 `context_budget` 字段上配置 `ContextBudget::new(max_input_tokens)`（默认阈值：达到 80% 时触发，裁剪至 50%）。系统会优先省略较早的工具输出；若仍超出预算，则会略去最早的对话回合及成组的工具交互，并在指令中予以说明。裁剪后的请求会随模型尝试一并写入检查点，因此恢复时会原样发送之前发出的内容；同时省略边界绝不会回退，从而保持请求前缀稳定以利于提示词缓存。当 Agent 配置了工具或线程中存在较早的消息时，发往 `anthropic/…` 模型的请求会将该前缀标记为可缓存。每个 `step-start` 事件都会携带一个 `context` 对象，记录当前估算值及被裁剪的内容。
 - **历史中的图片。** 无论数据体积多大，较早的图片在历史窗口中一律按 6 400 个字符计算，且单个窗口最多承载 4 MiB 的图片数据。摘要、标题和召回都会将其读作 `[image]`。
 - **对话压缩。** `Registry::set_conversation_compaction(ConversationCompactionConfig::new(model_ref))` 会在未摘要历史达到 `compact_at_tokens`（默认 48 000）时，使用已注册的模型源为线程中较早的部分生成摘要，并逐字保留最近的消息。摘要是带有 `summary` 角色的线程消息；每份新摘要都会折叠并入前一份摘要，后续运行会收到最新摘要及其之后的消息，从而确保每条消息都精确送达模型一次。压缩任务在后台运行，支持跨重启恢复，若有另一份摘要先行落地则会丢弃当前任务。`Runtime::compact_thread`（或 `POST /v1/threads/{id}/compact`）支持按需触发摘要。
+- **运行内摘要。** 启用 `.with_summarize_runs(true)` 后，当一次长运行接近其 `ContextBudget` 时，同一个模型还会为其中最早的工具调用（包含输出）生成摘要。该过程在后台执行，一旦预算需要腾出空间，生成的摘要就会替换这些调用；在摘要就绪前，系统会按上述方式省略较早的输出。摘要所消耗的 token 和费用计入本次运行的用量与预算。
 
 ### 工作流
 

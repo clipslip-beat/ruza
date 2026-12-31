@@ -1,14 +1,11 @@
 //! Runs an agent's input reviewers, and the built-in reviewer that asks a model.
 //!
-//! A model review is a hidden run on its own thread. Its request ID is derived from the reviewed
-//! run, so a restart picks up the same review instead of paying for a second one, and
-//! [`Runtime::get_run_usage`] and shared budgets can attribute it.
-use super::AgentDefinition;
+//! A model review is a [helper](super::helper) of the reviewed run.
+use super::{AgentDefinition, helper};
 use crate::{
     Error, Registry, Result, Run, RunId, RunStatus, Runtime, StartRun, Target, TargetKind,
     config::ModelRef,
     processors::{ProcessorContext, ProcessorRef, ProcessorStage},
-    runtime::AdmissionOrigin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -81,11 +78,6 @@ impl Registry {
                 }))),
         )
     }
-}
-
-/// Prefix of the request IDs of all model reviews of one run.
-pub(crate) fn request_prefix(run_id: &RunId) -> String {
-    format!("obsjob:review:{run_id}:")
 }
 
 /// Keeps a run's input out of what models read later (history, summaries, recall) until the node
@@ -261,19 +253,14 @@ impl Runtime {
         version: &str,
         input: &Value,
     ) -> Result<Run> {
-        let key = crate::digest::sha256_hex(format!("{node_id}:{version}"));
-        let request_id = format!("{}{}", request_prefix(run_id), &key[..16]);
-        let thread_id = crate::ThreadId::from(&request_id);
-        let mut tx = self.write_tx().await?;
-        crate::memory::compaction::insert_job_thread(tx.db(), &thread_id, "Input review").await?;
-        tx.commit().await?;
-        let target = Target::new(TargetKind::Agent, AGENT_ID).with_version(version);
-        let request = StartRun::new(request_id, thread_id, target, review_message(input));
-        self.start_internal(
-            request,
-            AdmissionOrigin::InputReview {
-                parent_run_id: run_id,
-            },
+        let key = format!("review:{}", helper::node_key(node_id, version));
+        let reviewer = Target::new(TargetKind::Agent, AGENT_ID).with_version(version);
+        self.start_helper(
+            run_id,
+            &key,
+            "Input review",
+            reviewer,
+            review_message(input),
         )
         .await
     }
