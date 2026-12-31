@@ -680,6 +680,8 @@ headers = { Authorization = "$DOCS_MCP_TOKEN" }  # leading `$` expands from the 
 | `trust` | 运行该服务端的工具时不询问（默认 `false`） |
 | `timeout_secs` | 单次调用超时时间 |
 
+仅支持 2026-07-28 版本 MCP（没有 `initialize` 握手）的服务端同样可以正常使用。这类 stdio 服务端会先拒绝握手，因此会被启动两次。
+
 要在 MCP 客户端中使用 Ruza，可通过 stdio 或 HTTP 提供定义：
 
 ```sh

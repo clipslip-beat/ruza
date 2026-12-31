@@ -1,7 +1,8 @@
 #![cfg(feature = "mcp")]
 use rmcp::{
     ServiceExt,
-    model::CallToolRequestParams,
+    model::{CallToolRequestParams, ProtocolVersion},
+    service::{ClientLifecycleMode, ClientServiceExt},
     transport::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     },
@@ -62,27 +63,30 @@ async fn sdk_http_service_handshake_workflow_and_origin_guard() {
         .await
         .unwrap();
     assert_eq!(blocked.status(), reqwest::StatusCode::FORBIDDEN);
-    let transport = StreamableHttpClientTransport::with_client(
-        reqwest::Client::new(),
-        StreamableHttpClientTransportConfig::with_uri(url),
-    );
-    let mut client = ().serve(transport).await.unwrap();
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 1);
-    assert!(
-        client
-            .call_tool(CallToolRequestParams::new("denied"))
+    let modern = ClientLifecycleMode::Discover {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+    };
+    for lifecycle in [ClientLifecycleMode::Initialize, modern] {
+        let transport = StreamableHttpClientTransport::with_client(
+            reqwest::Client::new(),
+            StreamableHttpClientTransportConfig::with_uri(url.clone()),
+        );
+        let mut client = ().serve_with_lifecycle(transport, lifecycle).await.unwrap();
+        assert_eq!(client.list_all_tools().await.unwrap().len(), 1);
+        assert!(
+            client
+                .call_tool(CallToolRequestParams::new("denied"))
+                .await
+                .is_err()
+        );
+        let arguments = json!({"text":"real HTTP"}).as_object().unwrap().clone();
+        let result = client
+            .call_tool(CallToolRequestParams::new("echo").with_arguments(arguments))
             .await
-            .is_err()
-    );
-    let result = client
-        .call_tool(
-            CallToolRequestParams::new("echo")
-                .with_arguments(json!({"text":"real HTTP"}).as_object().unwrap().clone()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(result.structured_content.unwrap()["text"], "real HTTP");
-    client.close().await.unwrap();
+            .unwrap();
+        assert_eq!(result.structured_content.unwrap()["text"], "real HTTP");
+        client.close().await.unwrap();
+    }
     server.abort();
     let _ = server.await;
     runtime.shutdown(Duration::from_secs(5)).await.unwrap();

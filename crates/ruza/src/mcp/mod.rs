@@ -27,7 +27,7 @@ use std::{
 use rmcp::{
     ServiceExt,
     model::CallToolRequestParams,
-    service::{RoleClient, RunningService},
+    service::{ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService},
     transport::TokioChildProcess,
 };
 use serde_json::{Value, json};
@@ -200,6 +200,88 @@ impl ClientSide {
             events: tokio::sync::broadcast::channel(64).0,
         }
     }
+
+    /// Connects with the `initialize` handshake, and if the server refuses it, the way protocol
+    /// version 2026-07-28 does without one. Servers that speak both are used as before.
+    ///
+    /// The second attempt gets its own transport: a refused one may be closed. If it fails too, the
+    /// error is that of the first.
+    async fn connect<T, E, A>(
+        self,
+        timeout: Duration,
+        transport: impl Fn() -> Result<T>,
+    ) -> Result<
+        std::result::Result<
+            RunningService<RoleClient, Self>,
+            Box<rmcp::service::ClientInitializeError>,
+        >,
+    >
+    where
+        T: rmcp::transport::IntoTransport<RoleClient, E, A>,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let connect = async {
+            let refused = match self.clone().serve(transport()?).await {
+                Ok(service) => return Ok(Ok(service)),
+                Err(error) => error,
+            };
+            let modern = ClientLifecycleMode::Discover {
+                preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+            };
+            let service = self.serve_with_lifecycle(transport()?, modern).await;
+            Ok(service.map_err(|_| Box::new(refused)))
+        };
+        tokio::time::timeout(timeout, connect)
+            .await
+            .map_err(|_| Error::Internal("MCP initialization timed out".into()))?
+    }
+}
+
+/// Passes on what a listen subscription reports. When it ends without having been cancelled, opens
+/// another one and reports the resource as changed, because a change may have been missed.
+async fn report_changes(
+    peer: rmcp::Peer<RoleClient>,
+    mut subscription: rmcp::service::Subscription,
+    uri: String,
+    events: tokio::sync::broadcast::Sender<ResourceEvent>,
+) {
+    use rmcp::model::ServerNotification;
+    const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+    loop {
+        while let Ok(Some(notification)) = subscription.next().await {
+            let event = match notification {
+                ServerNotification::ResourceUpdatedNotification(notification) => {
+                    ResourceEvent::Updated {
+                        uri: notification.params.uri,
+                    }
+                }
+                ServerNotification::ResourceListChangedNotification(_) => {
+                    ResourceEvent::ListChanged
+                }
+                _ => continue,
+            };
+            let _ = events.send(event);
+        }
+        let mut pause = Duration::from_secs(1);
+        subscription = loop {
+            tokio::time::sleep(pause).await;
+            if peer.is_transport_closed() {
+                return;
+            }
+            match peer.listen(resource_filter(&uri)).await {
+                Ok(subscription) => break subscription,
+                Err(_) => pause = (pause * 2).min(LONGEST_PAUSE),
+            }
+        };
+        let _ = events.send(ResourceEvent::Updated { uri: uri.clone() });
+    }
+}
+
+fn resource_filter(uri: &str) -> rmcp::model::SubscriptionFilter {
+    rmcp::model::SubscriptionFilter::builder()
+        .resource_subscription(uri)
+        .resources_list_changed()
+        .build()
 }
 
 /// Holds an MCP session; dropping the last clone closes the transport and cleans up child processes.
@@ -236,14 +318,15 @@ impl McpConnection {
             ));
         }
         let identity = serde_json::to_string(&(&config.command, &config.args))?;
-        let mut command = Command::new(&config.command);
-        command.args(&config.args);
-        let transport =
-            TokioChildProcess::new(command).map_err(|e| Error::Internal(e.to_string()))?;
         let client = ClientSide::new(&config.namespace, options);
-        let service = tokio::time::timeout(config.timeout, client.serve(transport))
-            .await
-            .map_err(|_| Error::Internal("MCP initialization timed out".into()))?
+        let transport = || {
+            let mut command = Command::new(&config.command);
+            command.args(&config.args);
+            TokioChildProcess::new(command).map_err(|e| Error::Internal(e.to_string()))
+        };
+        let service = client
+            .connect(config.timeout, transport)
+            .await?
             .map_err(|e| Error::Internal(e.to_string()))?;
         Self::finish(
             service,
@@ -297,12 +380,15 @@ impl McpConnection {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| Error::Internal("failed to initialize MCP HTTP client".into()))?;
-        let transport =
-            rmcp::transport::StreamableHttpClientTransport::with_client(client, transport_config);
-        let client_side = ClientSide::new(&config.namespace, options);
-        let service = tokio::time::timeout(config.timeout, client_side.serve(transport))
-            .await
-            .map_err(|_| Error::Internal("MCP initialization timed out".into()))?
+        let transport = || {
+            Ok(rmcp::transport::StreamableHttpClientTransport::with_client(
+                client.clone(),
+                transport_config.clone(),
+            ))
+        };
+        let service = ClientSide::new(&config.namespace, options)
+            .connect(config.timeout, transport)
+            .await?
             .map_err(|_| Error::Internal("MCP HTTP initialization failed".into()))?;
         Self::finish(
             service,
@@ -357,31 +443,24 @@ impl McpConnection {
     /// Asks the server to report changes to `uri` as [`ResourceEvent::Updated`].
     ///
     /// Uses a listen subscription on servers that support one and the older
-    /// `resources/subscribe` request otherwise.
+    /// `resources/subscribe` request otherwise. Servers with listen subscriptions report
+    /// [`ResourceEvent::ListChanged`] only while there is one, and once for each.
     pub async fn subscribe_resource(&self, uri: &str) -> Result<()> {
-        let filter = rmcp::model::SubscriptionFilter::builder()
-            .resource_subscription(uri)
-            .build();
-        let listened = tokio::time::timeout(self.timeout, self.service.listen(filter)).await;
-        match listened {
-            Ok(Ok(mut subscription)) => {
-                let events = self.events.clone();
-                let task = tokio::spawn(async move {
-                    while let Ok(Some(notification)) = subscription.next().await {
-                        let event = match notification {
-                            rmcp::model::ServerNotification::ResourceUpdatedNotification(
-                                notification,
-                            ) => ResourceEvent::Updated {
-                                uri: notification.params.uri,
-                            },
-                            rmcp::model::ServerNotification::ResourceListChangedNotification(_) => {
-                                ResourceEvent::ListChanged
-                            }
-                            _ => continue,
-                        };
-                        let _ = events.send(event);
-                    }
-                });
+        let listen = self.service.listen(resource_filter(uri));
+        match tokio::time::timeout(self.timeout, listen).await {
+            Ok(Ok(subscription)) => {
+                let accepted = &subscription.acknowledged().resource_subscriptions;
+                if !accepted.iter().flatten().any(|accepted| accepted == uri) {
+                    return Err(Error::Conflict(
+                        "MCP server refused the resource subscription".into(),
+                    ));
+                }
+                let task = tokio::spawn(report_changes(
+                    self.service.peer().clone(),
+                    subscription,
+                    uri.to_owned(),
+                    self.events.clone(),
+                ));
                 if let Some(previous) = self.listens.lock().unwrap().insert(uri.to_owned(), task) {
                     previous.abort();
                 }

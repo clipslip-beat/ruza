@@ -934,6 +934,9 @@ headers = { Authorization = "$DOCS_MCP_TOKEN" }  # leading `$` expands from the 
 | `trust` | Run this server's tools without asking (default `false`) |
 | `timeout_secs` | Per-call timeout |
 
+Servers that only speak the 2026-07-28 version of MCP, which has no `initialize` handshake, work
+too. A stdio server of that kind is started twice, because it refuses the handshake first.
+
 To use Ruza from an MCP client, serve definitions over stdio or HTTP:
 
 ```sh
