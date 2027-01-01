@@ -37,7 +37,7 @@ cargo run --locked -p ruza --example crash_recovery
 ```
 
 > [!IMPORTANT]
-> Ruza is an alpha developer preview (`0.1.0-alpha.2`). APIs and the SQLite schema still change,
+> Ruza is an alpha developer preview (`0.1.0-alpha.3`). APIs and the SQLite schema still change,
 > and nothing has been battle-tested in production.
 > See [Status](#status) for what is verified and what is not.
 
@@ -70,7 +70,7 @@ is unavailable.
 
 ```toml
 [dependencies]
-ruza = "0.1.0-alpha.2"
+ruza = "0.1.0-alpha.3"
 ```
 
 Continue with [Building with the SDK](#building-with-the-sdk). The crates have optional features
@@ -83,8 +83,8 @@ The command serves the runtime over HTTP, creates application projects, and incl
 terminal agent. Cargo installs a pre-release only when you name its version:
 
 ```sh
-cargo install --locked ruza-cli --version 0.1.0-alpha.2                          # default features
-cargo install --locked ruza-cli --version 0.1.0-alpha.2 --features iroh,wasm     # add optional features
+cargo install --locked ruza-cli --version 0.1.0-alpha.3                          # default features
+cargo install --locked ruza-cli --version 0.1.0-alpha.3 --features iroh,wasm     # add optional features
 ```
 
 Prebuilt binaries for x86-64 Linux and Apple silicon Macs, with `iroh` and `wasm` included, are on

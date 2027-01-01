@@ -18,14 +18,14 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 base64 = "0.22"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color"] }
-ruza-client = { version = "0.1.0-alpha.2", path = "../ruza-client" }
+ruza-client = { version = "0.1.0-alpha.3", path = "../ruza-client" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
-ruza = { version = "0.1.0-alpha.2", path = "../ruza" }
-ruza-server = { version = "0.1.0-alpha.2", path = "../ruza-server", default-features = false }
-ruza-tools = { version = "0.1.0-alpha.2", path = "../ruza-tools" }
+ruza = { version = "0.1.0-alpha.3", path = "../ruza" }
+ruza-server = { version = "0.1.0-alpha.3", path = "../ruza-server", default-features = false }
+ruza-tools = { version = "0.1.0-alpha.3", path = "../ruza-tools" }
 tempfile = "3"

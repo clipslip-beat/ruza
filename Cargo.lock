@@ -5066,7 +5066,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "ruza"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5114,7 +5114,7 @@ dependencies = [
 
 [[package]]
 name = "ruza-cli"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "clap",
  "futures-util",
@@ -5143,7 +5143,7 @@ dependencies = [
 
 [[package]]
 name = "ruza-client"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -5155,7 +5155,7 @@ dependencies = [
 
 [[package]]
 name = "ruza-server"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "axum",
  "chrono",
@@ -5185,7 +5185,7 @@ dependencies = [
 
 [[package]]
 name = "ruza-tools"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "html2text",
  "ignore",
@@ -5204,7 +5204,7 @@ dependencies = [
 
 [[package]]
 name = "ruza-tui"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "ratatui",

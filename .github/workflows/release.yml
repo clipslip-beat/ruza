@@ -1,6 +1,6 @@
 name: Release
 
-# Pushing a tag such as v0.1.0-alpha.2 runs the full gate, publishes every crate to crates.io in
+# Pushing a tag such as v0.1.0-alpha.3 runs the full gate, publishes every crate to crates.io in
 # dependency order, and creates a GitHub release with prebuilt `ruza` binaries. If publishing stops
 # halfway, re-run the failed job: it resumes with the crates that are still missing.
 # GitHub cancels a macOS job that finds no free runner within 15 minutes, so publishing does not
