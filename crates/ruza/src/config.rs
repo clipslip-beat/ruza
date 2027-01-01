@@ -620,6 +620,7 @@ impl Runtime {
                 .map(|tool| tool.id.clone())
                 .collect(),
             delegates: config.delegates.clone(),
+            delegate_descriptions: Default::default(),
             max_steps: config.max_steps,
             max_concurrent_tools: crate::agent::DEFAULT_MAX_CONCURRENT_TOOLS,
             model_settings: config.model_settings.clone(),

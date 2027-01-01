@@ -93,9 +93,8 @@ pub(crate) fn plan(
     max_input_tokens: u64,
     state: &mut StepSummaries,
 ) -> Option<SummaryJob> {
-    // Half-way between the thresholds leaves the model time to finish before trimming starts.
     let target = budget.threshold(budget.target_percent);
-    let start_at = (target + budget.threshold(budget.compact_at_percent)) / 2;
+    let start_at = budget.summarize_at();
     if state.pending.is_some()
         || state.ready.is_some()
         || state.failures >= MAX_FAILURES

@@ -96,7 +96,7 @@ async fn v13_delegation_ledger_survives_v14_upgrade() {
             .fetch_one(&pool)
             .await
             .unwrap(),
-        24
+        25
     );
     let row = sqlx::query(
         "SELECT origin_kind,parent_call_id,applied,data FROM child_invocations WHERE id='child-1'",

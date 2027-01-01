@@ -82,6 +82,14 @@ impl Checkpoints {
         Ok(self.dir.join(run_id))
     }
 
+    /// Removes the copies kept for a run, whose edits can then no longer be undone.
+    pub fn forget(&self, run_id: &str) -> io::Result<()> {
+        match std::fs::remove_dir_all(self.run_dir(run_id)?) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            done => done,
+        }
+    }
+
     fn manifest(dir: &Path) -> io::Result<BTreeMap<String, Option<String>>> {
         match std::fs::read(dir.join(MANIFEST)) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),

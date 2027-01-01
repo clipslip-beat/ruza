@@ -544,6 +544,7 @@ impl McpConnection {
                 )));
             }
             let connection = self.clone();
+            let tool_id = local_name.clone();
             let definition = ToolDefinition {
                 id: local_name,
                 title: None,
@@ -579,6 +580,7 @@ impl McpConnection {
                     serde_json::to_value(result).map_err(Into::into)
                 }
             })?;
+            registry.set_model_text(&tool_id, mcp_model_text);
         }
         Ok(())
     }
@@ -835,6 +837,20 @@ impl rmcp::ServerHandler for McpServer {
     }
 }
 
+/// The model reads the texts of a result without the envelope around them. Results with pictures or
+/// other data stay JSON.
+fn mcp_model_text(output: &Value) -> Result<String> {
+    let blocks = output["content"].as_array().map_or(&[][..], Vec::as_slice);
+    let texts: Option<Vec<&str>> = blocks
+        .iter()
+        .map(|block| block["text"].as_str().filter(|_| block["type"] == "text"))
+        .collect();
+    match texts.map(|texts| texts.join("\n")) {
+        Some(text) if !text.trim().is_empty() => Ok(text),
+        _ => crate::registry::model_text(output),
+    }
+}
+
 fn mcp_tool_error_message(result: &rmcp::model::CallToolResult) -> String {
     let text: String = result
         .content
@@ -868,11 +884,29 @@ mod tests {
     use crate::{RunStatus, Runtime, StartRun, Target, TargetKind, Workflow, WorkflowNode};
     use axum::response::IntoResponse;
     use rmcp::model::{
-        CallToolResponse, CallToolResult, ErrorData, ListToolsResult, PaginatedRequestParams,
-        ServerCapabilities, ServerConfig, Tool,
+        CallToolResponse, CallToolResult, ContentBlock, ErrorData, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
     };
     use rmcp::service::{RequestContext, RoleServer};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn the_model_reads_the_text_of_a_result() {
+        let read = |result: CallToolResult| {
+            mcp_model_text(&serde_json::to_value(result).unwrap()).unwrap()
+        };
+        let text = |text: &str| ContentBlock::text(text);
+        let code = "let a = \"b\";\n";
+        assert_eq!(read(CallToolResult::success(vec![text(code)])), code);
+        assert_eq!(
+            read(CallToolResult::success(vec![text("a"), text("b")])),
+            "a\nb"
+        );
+        let picture = ContentBlock::image("AAAA", "image/png");
+        let mixed = read(CallToolResult::success(vec![text("a"), picture]));
+        assert!(mixed.starts_with('{') && mixed.contains("image/png"));
+        assert!(read(CallToolResult::success(vec![])).starts_with('{'));
+    }
 
     #[derive(Clone)]
     struct Remote {

@@ -301,7 +301,7 @@ return {{sum: values.reduce((a, b) => a + b, 0), count: values.length}};
         "instructions":"Use execute_js and return its derived result.",
         "tool_refs":[
             {"kind":"tool","id":"execute_js","version":"1"},
-            {"kind":"tool","id":"read_file","version":"1"}
+            {"kind":"tool","id":"read_file","version":"2"}
         ]
     });
     let draft = client
@@ -610,7 +610,7 @@ return {{derived, length: derived.length}};
         .await
         .unwrap();
         assert_eq!(pending.tool_id, "write_file");
-        assert_eq!(pending.definition_version, "1-approval");
+        assert_eq!(pending.definition_version, "2-approval");
         assert_eq!(
             pending.input,
             json!({"path":destination,"content":reversed})
@@ -629,7 +629,7 @@ return {{derived, length: derived.length}};
         assert_eq!(event.payload["args"], pending.input);
         assert_eq!(
             event.payload["approval"]["definition_version"],
-            "1-approval"
+            "2-approval"
         );
         let calls = api.code_mode_calls(id, None).await.unwrap();
         assert_eq!(calls.len(), 3);

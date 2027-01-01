@@ -3,6 +3,7 @@
 //! All durable state transitions, tool ledgers, memory updates, schedules, and evaluations execute
 //! exclusively inside the SDK [`Runtime`]; this crate enforces loopback, Origin, and Bearer token
 //! guards, single-use WebSocket connection tickets, structured error envelopes, and bounded drain.
+//! A [`User`] has a token of their own and sees only their own threads.
 //! [`A2aConfig`] also offers agents to other frameworks over the Agent2Agent protocol.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -18,7 +19,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         ConnectInfo, DefaultBodyLimit, FromRequest, Path, Query, Request, State, WebSocketUpgrade,
         ws::{Message as WsMessage, WebSocket},
@@ -43,13 +44,19 @@ mod a2a;
 pub mod iroh;
 mod progress;
 pub mod providers;
+mod users;
 pub use a2a::{A2aAgent, A2aConfig, A2aSkill};
 #[cfg(feature = "iroh")]
 pub use iroh::IrohTransport;
+use users::CurrentUser;
+pub use users::User;
 
 #[derive(Clone, Default)]
 pub struct ServerConfig {
     pub token: Option<String>,
+    /// People with tokens of their own, who see only their own threads. Needs `token`, which is then
+    /// the administrator's.
+    pub users: Vec<User>,
     pub webhooks: Vec<WebhookBinding>,
     pub allowed_origin: Option<String>,
     pub assets: Option<PathBuf>,
@@ -111,8 +118,11 @@ impl WebhookBinding {
 
 impl ServerConfig {
     pub fn validate(&self) -> ruza::Result<()> {
+        users::validate(&self.users, self.token.as_deref())?;
+        let of_user = |token: &str| self.users.iter().any(|user| user.token == token);
         for (index, binding) in self.webhooks.iter().enumerate() {
             if self.token.as_deref() == Some(binding.token.as_str())
+                || of_user(&binding.token)
                 || self.webhooks[..index]
                     .iter()
                     .any(|other| other.name == binding.name || other.token == binding.token)
@@ -127,11 +137,13 @@ impl ServerConfig {
             a2a.validate(self.token.is_some())?;
             let taken = |token: &str| {
                 self.token.as_deref() == Some(token)
+                    || of_user(token)
                     || self.webhooks.iter().any(|binding| binding.token == token)
             };
             if a2a.clients.iter().any(|(_, token)| taken(token)) {
                 return Err(Error::Invalid(
-                    "A2A clients must not share a token with the server or a webhook".into(),
+                    "A2A clients must not share a token with the server, a user or a webhook"
+                        .into(),
                 ));
             }
         }
@@ -145,6 +157,7 @@ struct AppState {
     // Fields drop in declaration order: the Runtime must be released before notifying the host owner that it has exited.
     _lifetime: TaskTrackerToken,
     token: Option<Arc<str>>,
+    users: Arc<Vec<User>>,
     webhooks: Arc<Vec<WebhookBinding>>,
     origin: Option<String>,
     tickets: Arc<Mutex<TicketStore>>,
@@ -418,6 +431,7 @@ fn build_router(
         runtime,
         _lifetime: lifetimes.token(),
         token: config.token.map(Arc::from),
+        users: Arc::new(config.users),
         webhooks: Arc::new(config.webhooks),
         origin: config.allowed_origin.clone(),
         tickets: Arc::new(Mutex::new(TicketStore::default())),
@@ -476,7 +490,17 @@ fn build_router(
         .route("/v1/experiments/{id}/resume", post(resume_experiment))
         .route("/v1/ws-tickets", post(issue_ticket))
         .route("/v1/threads", get(list_threads).post(create_thread))
-        .route("/v1/threads/{id}", get(get_thread).put(update_thread))
+        .route(
+            "/v1/threads/{id}",
+            get(get_thread).put(update_thread).delete(delete_thread),
+        )
+        .route("/v1/threads/{id}/export", get(export_thread))
+        .route("/v1/threads/{id}/fork", post(fork_thread))
+        .route(
+            "/v1/threads/import",
+            post(import_thread).layer(DefaultBodyLimit::max(MAX_EXPORT_BYTES)),
+        )
+        .route("/v1/resources/{id}", axum::routing::delete(delete_resource))
         .route("/v1/threads/{id}/messages", get(messages))
         .route("/v1/threads/{id}/compact", post(compact_thread))
         .route(
@@ -1131,11 +1155,20 @@ async fn authenticate(State(state): State<AppState>, mut request: Request, next:
             .and_then(|v| v.strip_prefix("Bearer "))
             .is_some_and(|v| !token.is_empty() && constant_time_eq(v.as_bytes(), token.as_bytes()));
         if !valid {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error":{"code":ErrorCode::Unauthorized,"message":"valid access token required"}})),
-            )
-                .into_response();
+            let Some(user) = users::find(&state.users, request.headers()) else {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error":{"code":ErrorCode::Unauthorized,"message":"valid access token required"}})),
+                )
+                    .into_response();
+            };
+            if let Err(error) = user
+                .check(&state, request.method(), request.uri().path())
+                .await
+            {
+                return ApiError::from(error).into_response();
+            }
+            request.extensions_mut().insert(user);
         }
     }
     next.run(request).await
@@ -1551,8 +1584,16 @@ struct ThreadInput {
 }
 async fn create_thread(
     State(s): State<AppState>,
-    Json(input): Json<ThreadInput>,
+    user: Option<Extension<CurrentUser>>,
+    Json(mut input): Json<ThreadInput>,
 ) -> ApiResult<impl IntoResponse> {
+    if let Some(Extension(user)) = user {
+        let own = user.resource_id.to_string();
+        if input.resource_id.is_some_and(|asked| asked != own) {
+            return Err(Error::Forbidden("threads of a user belong to that user".into()).into());
+        }
+        input.resource_id = Some(own);
+    }
     Ok((
         StatusCode::CREATED,
         Json(
@@ -1579,6 +1620,7 @@ struct ThreadQuery {
 }
 async fn list_threads(
     State(s): State<AppState>,
+    user: Option<Extension<CurrentUser>>,
     Query(query): Query<ThreadQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let archived = match query.archived {
@@ -1586,9 +1628,15 @@ async fn list_threads(
         ArchivedFilter::Archived => Some(true),
         ArchivedFilter::All => None,
     };
-    Ok(Json(
-        json!({"threads":s.runtime.list_threads_filtered(archived).await?}),
-    ))
+    let threads = match user {
+        Some(Extension(user)) => {
+            s.runtime
+                .list_threads_of(&user.resource_id, archived)
+                .await?
+        }
+        None => s.runtime.list_threads_filtered(archived).await?,
+    };
+    Ok(Json(json!({"threads": threads})))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1601,6 +1649,64 @@ async fn get_thread(
     Path(id): Path<ruza::ThreadId>,
 ) -> ApiResult<Json<ruza::Thread>> {
     Ok(Json(s.runtime.get_thread(&id).await?))
+}
+async fn export_thread(
+    State(s): State<AppState>,
+    Path(id): Path<ruza::ThreadId>,
+) -> ApiResult<Json<ruza::ThreadExport>> {
+    Ok(Json(s.runtime.export_thread(&id).await?))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForkInput {
+    /// The last run that the copy has.
+    #[serde(default)]
+    through_run_id: Option<ruza::RunId>,
+}
+async fn fork_thread(
+    State(s): State<AppState>,
+    Path(id): Path<ruza::ThreadId>,
+    Json(input): Json<ForkInput>,
+) -> ApiResult<impl IntoResponse> {
+    let thread = s.runtime.fork_thread(&id, input.through_run_id.as_ref());
+    Ok((StatusCode::CREATED, Json(thread.await?)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportQuery {
+    resource_id: Option<String>,
+}
+/// Users import for themselves, whoever the thread belonged to where it came from.
+async fn import_thread(
+    State(s): State<AppState>,
+    user: Option<Extension<CurrentUser>>,
+    Query(query): Query<ImportQuery>,
+    Json(export): Json<ruza::ThreadExport>,
+) -> ApiResult<Json<ruza::Thread>> {
+    let resource = match (&user, query.resource_id) {
+        (Some(user), Some(resource)) if resource != *user.resource_id => {
+            return Err(Error::Forbidden("users import only for themselves".into()).into());
+        }
+        (Some(user), _) => Some(user.resource_id.to_string()),
+        (None, resource) => resource,
+    };
+    let thread = s.runtime.import_thread(export, resource.as_deref());
+    Ok(Json(thread.await?))
+}
+async fn delete_thread(
+    State(s): State<AppState>,
+    Path(id): Path<ruza::ThreadId>,
+) -> ApiResult<Json<serde_json::Value>> {
+    s.runtime.delete_thread(&id).await?;
+    Ok(Json(json!({"deleted": true})))
+}
+/// Deletes everything about a resource, often a user: its threads, notes and documents.
+async fn delete_resource(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let threads = s.runtime.delete_resource(&id).await?;
+    Ok(Json(json!({"deleted_threads": threads})))
 }
 /// Summarizes the older part of a thread now and waits for the summary.
 async fn compact_thread(
@@ -1764,6 +1870,7 @@ async fn webhook(
 
 /// Body limit of the routes that take agent input. JSON escapes can double the size of a text, so
 /// input within the runtime's own limit always gets through; other routes keep the 2 MiB default.
+const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RUN_BODY_BYTES: usize = 2 * ruza::MAX_AGENT_INPUT_BYTES + 64 * 1024;
 
 #[derive(Deserialize)]
@@ -1792,8 +1899,12 @@ async fn list_thread_inbox(
 async fn enqueue_thread_inbox(
     State(s): State<AppState>,
     Path(id): Path<ruza::ThreadId>,
+    user: Option<Extension<CurrentUser>>,
     Json(input): Json<ThreadInboxInput>,
 ) -> ApiResult<impl IntoResponse> {
+    if let (Some(Extension(user)), Some(context)) = (user, &input.request_context) {
+        user.may_send(context)?;
+    }
     if let Some(body_thread_id) = &input.thread_id
         && body_thread_id != &id
     {
@@ -2310,16 +2421,29 @@ struct RunQuery {
 }
 async fn list_runs(
     State(s): State<AppState>,
+    user: Option<Extension<CurrentUser>>,
     Query(q): Query<RunQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    Ok(Json(
-        json!({"runs":s.runtime.list_runs(q.thread_id.as_ref()).await?}),
-    ))
+    let runs = match (user, &q.thread_id) {
+        (Some(Extension(user)), None) => s.runtime.list_runs_of(&user.resource_id).await?,
+        (user, thread_id) => {
+            if let (Some(Extension(user)), Some(id)) = (user, thread_id) {
+                user.owns_thread(&s, id).await?;
+            }
+            s.runtime.list_runs(thread_id.as_ref()).await?
+        }
+    };
+    Ok(Json(json!({"runs": runs})))
 }
 async fn start(
     State(s): State<AppState>,
+    user: Option<Extension<CurrentUser>>,
     Json(input): Json<StartRunInput>,
 ) -> ApiResult<impl IntoResponse> {
+    if let Some(Extension(user)) = user {
+        user.owns_thread(&s, &input.run.thread_id).await?;
+        user.may_send(&input.run.request_context)?;
+    }
     let run = match input.budget {
         Some(budget) => s.runtime.start_with_budget(input.run, budget).await?,
         None => s.runtime.start(input.run).await?,
@@ -2392,8 +2516,12 @@ struct SuspendedQuery {
 }
 async fn list_suspended_runs(
     State(s): State<AppState>,
-    Query(query): Query<SuspendedQuery>,
+    user: Option<Extension<CurrentUser>>,
+    Query(mut query): Query<SuspendedQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    if let Some(Extension(user)) = user {
+        query.resource_id = Some(user.resource_id.to_string());
+    }
     Ok(Json(
         json!({"runs":s.runtime.list_suspended_runs(query.thread_id.as_ref(), query.resource_id.as_deref()).await?}),
     ))
@@ -2615,8 +2743,12 @@ struct TicketInput {
 }
 async fn issue_ticket(
     State(s): State<AppState>,
+    user: Option<Extension<CurrentUser>>,
     Json(input): Json<TicketInput>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    if let Some(Extension(user)) = user {
+        user.owns_run(&s, &input.run_id).await?;
+    }
     s.runtime.get_run(&input.run_id).await?;
     let ticket = s
         .tickets

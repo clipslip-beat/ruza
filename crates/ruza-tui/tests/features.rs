@@ -83,7 +83,7 @@ async fn drive(
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let worker = Worker::new(client, tx);
-    tokio::spawn(worker.clone().bootstrap());
+    tokio::spawn(worker.clone().bootstrap(true));
     let outcome = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(event) = rx.recv().await {
             for command in app.update(event) {
@@ -355,6 +355,55 @@ async fn reconciles_outcome_unknown_tool_call_and_continues_session_without_conf
     assert_eq!(resumed.thread.as_ref().unwrap().id, thread_id);
     assert_eq!(invocations.load(Ordering::SeqCst), 2);
 
+    let _ = server.stop.send(());
+    server.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_goes_on_from_an_earlier_message_and_keeps_the_original() {
+    let turns = vec![ScriptedTurn::text("Done.")];
+    let mut registry = Registry::new();
+    registry
+        .register_agent(AgentDefinition::new(
+            "ruza",
+            "1",
+            AgentModel::Scripted { turns },
+        ))
+        .unwrap();
+    let server = serve(registry).await;
+    let mut app = App::new("local");
+    let mut lines = vec!["/fork 1", "/fork 1", "second", "first"];
+    let mut sessions = Vec::new();
+    drive(
+        &mut app,
+        server.client.clone(),
+        |app| {
+            let settled = app.active_run.is_none() && app.target.is_some();
+            let ready = match lines.len() {
+                4 => settled,
+                // Each answer has arrived, and then the copy.
+                3 | 2 => settled && app.status == "ready" && app.composer.is_empty(),
+                1 => app.composer.text() == "second",
+                _ => false,
+            };
+            if !ready {
+                return Vec::new();
+            }
+            sessions.push(app.thread.as_ref().map(|it| it.id.clone()));
+            app.composer.clear();
+            app.status = "typing".into();
+            typed(lines.pop().unwrap())
+        },
+        |app| app.composer.text() == "first",
+    )
+    .await;
+    // One message back shows the first answer only, and one more back an empty session.
+    assert!(app.thread.is_none() && app.transcript.is_empty());
+    let (original, copy) = (sessions[2].clone().unwrap(), sessions[3].clone().unwrap());
+    assert_ne!(original, copy);
+    assert_eq!(server.client.runs(Some(&original)).await.unwrap().len(), 2);
+    let left = server.client.runs(Some(&copy)).await.unwrap();
+    assert_eq!((left.len(), &left[0].input), (1, &json!("first")));
     let _ = server.stop.send(());
     server.task.await.unwrap().unwrap();
 }

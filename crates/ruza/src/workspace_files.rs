@@ -56,17 +56,63 @@ fn trusted_parent(path: &Path) -> Result<()> {
     let owner = unsafe { libc::geteuid() };
     for (index, directory) in parent.ancestors().enumerate() {
         let metadata = std::fs::symlink_metadata(directory)?;
+        let sticky = index > 0 && metadata.mode() & 0o1000 != 0;
+        let writable_by_others = metadata.mode() & 0o002 != 0
+            || metadata.mode() & 0o020 != 0 && private_group(owner) != Some(metadata.gid());
         if !metadata.is_dir()
             || metadata.file_type().is_symlink()
             || (metadata.uid() != owner && (index == 0 || metadata.uid() != 0))
-            || (metadata.mode() & 0o022 != 0 && (index == 0 || metadata.mode() & 0o1000 == 0))
+            || (writable_by_others && !sticky)
         {
-            return Err(conflict(
-                "workspace directory must be owned by the current user and must not allow other users to replace files",
-            ));
+            return Err(Error::Conflict(format!(
+                "other users could replace the files of the workspace through the directory {0}: it must belong to you, and only you may write to it (try `chmod go-w {0}`)",
+                directory.display()
+            )));
         }
     }
     Ok(())
+}
+
+/// The group that has nobody but `user` in it, if there is one.
+///
+/// Many Linux systems give every user such a group and let it write to all new directories, so
+/// refusing those would refuse every project there. Accounts that these files do not list, for
+/// example from a directory service, count as having no such group.
+#[cfg(unix)]
+fn private_group(user: u32) -> Option<u32> {
+    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+    private_group_in(user, &read("/etc/passwd"), &read("/etc/group"))
+}
+
+#[cfg(unix)]
+fn private_group_in(user: u32, accounts: &str, groups: &str) -> Option<u32> {
+    // name:password:user ID:group ID:…
+    let accounts: Vec<(&str, u32, u32)> = accounts
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split(':').collect();
+            let number = |index: usize| fields.get(index)?.parse().ok();
+            Some((fields[0], number(2)?, number(3)?))
+        })
+        .collect();
+    let (name, _, group) = *accounts.iter().find(|(_, id, _)| *id == user)?;
+    if accounts
+        .iter()
+        .any(|(_, id, it)| *it == group && *id != user)
+    {
+        return None;
+    }
+    // name:password:group ID:members, and a group can have several lines.
+    let mut members = groups.lines().filter_map(|line| {
+        let fields: Vec<_> = line.split(':').collect();
+        (fields.get(2)?.parse() == Ok(group)).then(|| fields.get(3).copied().unwrap_or_default())
+    });
+    let first = members.next()?;
+    std::iter::once(first)
+        .chain(members)
+        .flat_map(|it| it.split(','))
+        .all(|it| it.trim().is_empty() || it.trim() == name)
+        .then_some(group)
 }
 
 #[cfg(not(unix))]
@@ -377,6 +423,38 @@ mod tests {
     use super::*;
     use sqlx::Connection;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    #[test]
+    fn only_a_group_without_anybody_else_is_private() {
+        let accounts = "root:x:0:0::/root:/bin/sh\nann:x:1000:1000::/home/ann:/bin/sh\nbob:x:1001:1001::/home/bob:/bin/sh\neve:x:1002:100::/home/eve:/bin/sh\nmax:x:1003:100::/home/max:/bin/sh\n";
+        let groups = "root:x:0:\nusers:x:100:\nann:x:1000:\nbob:x:1001:bob,ann\n";
+        let private = |user| private_group_in(user, accounts, groups);
+        assert_eq!(private(1000), Some(1000));
+        assert_eq!(private(1001), None, "ann is a member too");
+        assert_eq!(private(1002), None, "it is the group of max too");
+        assert_eq!(private(1004), None, "an account that is not listed");
+        assert_eq!(private_group_in(1000, accounts, "users:x:100:\n"), None);
+        let twice = "ann:x:1000:\nteam:x:1000:bob\n";
+        assert_eq!(private_group_in(1000, accounts, twice), None);
+        assert_eq!(private_group_in(1000, "ann:x:oops\n:::\n\n", groups), None);
+    }
+
+    #[test]
+    fn a_directory_that_a_group_may_write_to_needs_to_be_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&place).unwrap();
+        std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let metadata = std::fs::metadata(&place).unwrap();
+        let private = private_group(metadata.uid()) == Some(metadata.gid());
+        let opened = trusted_parent(&place.join("workspace.sqlite"));
+        assert_eq!(opened.is_ok(), private);
+        if let Err(error) = opened {
+            assert!(error.to_string().contains(&*place.to_string_lossy()));
+        }
+        std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(trusted_parent(&place.join("workspace.sqlite")).is_err());
+    }
 
     #[tokio::test]
     async fn sqlite_closed_sidecars_may_disappear_but_required_files_may_not() {

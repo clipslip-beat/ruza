@@ -187,6 +187,17 @@ fn agent_aliases_are_bounded_and_cannot_shadow_tools_or_each_other() {
             )
             .is_err()
     );
+    for (alias, description) in [
+        ("research", ""),
+        ("research", " "),
+        ("research", &*"a".repeat(4097)),
+        ("other", "Is no delegate."),
+    ] {
+        let described = agent("described", "1")
+            .with_delegates(vec![binding.clone()])
+            .with_delegate_description(alias, description);
+        assert!(registry.register_agent(described).is_err(), "{alias}");
+    }
     registry
         .register_tool::<Value, Value, _>("delegate_research", "1", false, |_, input| Ok(input))
         .unwrap();

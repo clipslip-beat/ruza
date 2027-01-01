@@ -102,6 +102,7 @@ fn agent_registry(dir: &Path, mode: &str) -> Registry {
             instructions: "test".into(),
             tools: vec!["first".into(), "second".into()],
             delegates: Vec::new(),
+            delegate_descriptions: Default::default(),
             max_steps: 3,
             model_settings: ruza::ModelSettings {
                 max_output_tokens: 1024,
@@ -711,6 +712,7 @@ fn multi_agent_registry(dir: &Path, mode: &str) -> Registry {
                 instructions: "test".into(),
                 tools: vec![name.into()],
                 delegates: Vec::new(),
+                delegate_descriptions: Default::default(),
                 max_steps: 3,
                 model_settings: ruza::ModelSettings {
                     max_output_tokens: 1024,

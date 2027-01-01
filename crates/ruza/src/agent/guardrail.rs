@@ -1,5 +1,8 @@
 //! Candidate responses are persisted and reviewed first; only after all guardrails accept can they enter Rig and tool dispatch.
-use super::{AgentCheckpoint, AgentDefinition, ModelTurn, decode_agent_state, encode_agent_state};
+use super::{
+    AgentCheckpoint, AgentDefinition, ModelTurn,
+    checkpoint::{read_agent_state, store_agent_state},
+};
 use crate::processors::{
     OutputStepContext, OutputStepDecision, OutputStepResponse, OutputStepToolCall, ProcessorStage,
 };
@@ -157,9 +160,9 @@ impl crate::Runtime {
     pub(crate) async fn recover_stopped_agent_candidates_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     ) -> Result<()> {
-        // Scan the candidate index range only once instead of repeatedly scanning snapshot tables per historical stop record.
+        // Starts from the stopped runs, which are few, instead of reading every snapshot.
         let run_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT a.run_id FROM agent_snapshots a JOIN run_controls c ON c.run_id=a.run_id WHERE json_extract(a.snapshot,'$.guardrail.phase.kind')='reviewing'",
+            "SELECT DISTINCT a.run_id FROM run_controls c CROSS JOIN agent_snapshots a ON a.run_id=c.run_id WHERE json_extract(a.snapshot,'$.guardrail.phase.kind')='reviewing'",
         )
         .fetch_all(&mut **tx)
         .await?;
@@ -195,7 +198,7 @@ impl crate::Runtime {
         .fetch_all(&mut **tx)
         .await?;
         for (node_id, stored) in candidates {
-            let mut checkpoint = decode_agent_state(&stored)?;
+            let mut checkpoint = read_agent_state(tx, &node_id, &stored).await?;
             let Some(state) = checkpoint.guardrail.as_mut() else {
                 return Err(Error::Conflict(
                     "candidate to stop is missing review state".into(),
@@ -208,7 +211,7 @@ impl crate::Runtime {
             };
             let retry_count = state.retry_count;
             let changed = sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=? AND run_id=? AND snapshot=?")
-                .bind(encode_agent_state(&checkpoint)?).bind(&node_id).bind(&run.id).bind(&stored)
+                .bind(store_agent_state(tx, &node_id, &checkpoint).await?).bind(&node_id).bind(&run.id).bind(&stored)
                 .execute(&mut **tx).await?;
             if changed.rows_affected() != 1 {
                 return Err(Error::Conflict(
@@ -251,13 +254,9 @@ impl crate::Runtime {
             .as_mut()
             .ok_or_else(|| Error::Conflict("candidate review state is missing".into()))?
             .phase = ReviewPhase::Terminated(termination);
-        let mut tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=? AND run_id=?")
-            .bind(encode_agent_state(checkpoint)?)
+            .bind(store_agent_state(&mut tx, node_id, checkpoint).await?)
             .bind(node_id)
             .bind(&run.id)
             .execute(&mut *tx)
@@ -299,7 +298,8 @@ impl crate::Runtime {
         .bind(run_id)
         .fetch_one(&self.inner.pool)
         .await?;
-        let mut checkpoint = decode_agent_state(&stored)?;
+        let mut checkpoint =
+            read_agent_state(&mut *self.inner.pool.acquire().await?, node_id, &stored).await?;
         let state = checkpoint
             .guardrail
             .as_ref()
@@ -342,11 +342,7 @@ impl crate::Runtime {
         {
             let owned = owned_attempt.lock().unwrap().take();
             if let Some(claim) = owned {
-                let mut tx = self
-                    .inner
-                    .pool
-                    .begin_with(crate::runtime::BEGIN_WRITE)
-                    .await?;
+                let mut tx = self.begin_write().await?;
                 let removed = sqlx::query("DELETE FROM agent_attempts WHERE node_instance_id=? AND run_id=? AND attempt_id=?")
                     .bind(node_id).bind(run_id).bind(claim).execute(&mut *tx).await?;
                 if removed.rows_affected() == 1 {
@@ -374,11 +370,7 @@ impl crate::Runtime {
             existing
         } else {
             let claim = typed_id(IdKind::Attempt);
-            let mut tx = self
-                .inner
-                .pool
-                .begin_with(crate::runtime::BEGIN_WRITE)
-                .await?;
+            let mut tx = self.begin_write().await?;
             sqlx::query("INSERT INTO agent_attempts(node_instance_id,run_id,attempt_id,message_id) VALUES (?,?,?,?)")
                 .bind(node_id).bind(run_id).bind(&claim).bind(&review.message_id).execute(&mut *tx).await?;
             sqlx::query(
@@ -463,11 +455,7 @@ impl crate::Runtime {
             || latest != stored
             || node_status != crate::NodeStatus::Running
         {
-            let mut tx = self
-                .inner
-                .pool
-                .begin_with(crate::runtime::BEGIN_WRITE)
-                .await?;
+            let mut tx = self.begin_write().await?;
             sqlx::query("DELETE FROM agent_attempts WHERE node_instance_id=? AND attempt_id=?")
                 .bind(node_id)
                 .bind(&claim)
@@ -567,13 +555,9 @@ impl crate::Runtime {
                 kind,
             });
         }
-        let mut tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let mut tx = self.begin_write().await?;
         let changed = sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=? AND run_id=? AND snapshot=?")
-            .bind(encode_agent_state(&checkpoint)?).bind(node_id).bind(run_id).bind(&stored).execute(&mut *tx).await?;
+            .bind(store_agent_state(&mut tx, node_id, &checkpoint).await?).bind(node_id).bind(run_id).bind(&stored).execute(&mut *tx).await?;
         if changed.rows_affected() != 1 {
             return Err(Error::Conflict(
                 "candidate review checkpoint has changed".into(),
@@ -675,6 +659,7 @@ pub(super) async fn test_barrier(phase: &str, run_id: &crate::RunId, node_id: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::checkpoint::{decode_text, encode_agent_state};
     use crate::agent::{AgentStepCheckpoint, EffectiveAgentRequest, ScriptedTurn};
     use rig_agent::run::{AgentRun, AgentRunStep, RunSpec, prepare_request};
 
@@ -740,21 +725,21 @@ mod tests {
                 .await
                 .unwrap();
         assert!(matches!(
-            decode_agent_state(&original.1)
-                .unwrap()
-                .guardrail
-                .unwrap()
-                .phase,
+            read_agent_state(
+                &mut runtime.inner.pool.acquire().await.unwrap(),
+                &original.0,
+                &original.1
+            )
+            .await
+            .unwrap()
+            .guardrail
+            .unwrap()
+            .phase,
             ReviewPhase::Reviewing(_)
         ));
         let mut current = runtime.get_run(&run.id).await.unwrap();
         let before = current.last_seq;
-        let mut tx = runtime
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await
-            .unwrap();
+        let mut tx = runtime.begin_write().await.unwrap();
         // On pure shutdown without a stop intent, known candidates must still be retained for the next review.
         Runtime::settle_stopped_agent_candidates_in_tx(&mut tx, &mut current)
             .await
@@ -839,7 +824,16 @@ mod tests {
                     .await
                     .unwrap();
             assert!(matches!(
-                decode_agent_state(&saved).unwrap().guardrail.unwrap().phase,
+                read_agent_state(
+                    &mut reopened.inner.pool.acquire().await.unwrap(),
+                    &original.0,
+                    &saved
+                )
+                .await
+                .unwrap()
+                .guardrail
+                .unwrap()
+                .phase,
                 ReviewPhase::Stopped
             ));
             assert!(!saved.contains("unaccepted private body"));
@@ -918,9 +912,9 @@ mod tests {
         let encoded = encode_agent_state(&checkpoint).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&encoded).unwrap()["format_version"],
-            3
+            4
         );
-        let mut restored = decode_agent_state(&encoded).unwrap();
+        let mut restored = decode_text(&encoded).unwrap();
         let ReviewPhase::Reviewing(review) = &restored.guardrail.as_ref().unwrap().phase else {
             panic!("missing candidate")
         };
@@ -959,7 +953,7 @@ mod tests {
         state.phase = ReviewPhase::Ready;
         state.retry_count = 1;
         state.rejected_requests_total = 1;
-        let mut restored = decode_agent_state(&encode_agent_state(&checkpoint).unwrap()).unwrap();
+        let mut restored = decode_text(&encode_agent_state(&checkpoint).unwrap()).unwrap();
         assert_eq!(request_number(&restored, 1).unwrap(), 2);
         assert!(matches!(
             restored.next_step().unwrap(),
@@ -1004,7 +998,7 @@ mod tests {
         });
         let encoded = encode_agent_state(&checkpoint).unwrap();
         assert!(!encoded.contains("non-projectable raw payload"));
-        let restored = decode_agent_state(&encoded).unwrap();
+        let restored = decode_text(&encoded).unwrap();
         let ReviewPhase::Terminated(termination) = &restored.guardrail.as_ref().unwrap().phase
         else {
             panic!("missing termination decision")

@@ -10,18 +10,23 @@ use std::{fmt, net::IpAddr, time::Duration};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{
     Method, Url,
-    header::{AUTHORIZATION, HeaderMap, HeaderValue},
+    header::{AUTHORIZATION, HeaderValue},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
-use tokio::net::TcpStream;
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream,
-    tungstenite::{Message as SocketMessage, protocol::WebSocketConfig},
+    WebSocketStream,
+    tungstenite::{
+        Message as SocketMessage,
+        handshake::{client::generate_key, derive_accept_key},
+        protocol::{Role, WebSocketConfig},
+    },
 };
 
 pub type ApiResult<T> = Result<T, ApiError>;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// What a server accepts as the export of a thread.
+const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 4 * 1024;
 const MAX_ERROR_CODE_CHARS: usize = 64;
 const MAX_ERROR_MESSAGE_CHARS: usize = 256;
@@ -108,7 +113,8 @@ impl std::error::Error for ApiError {}
 pub struct ApiClient {
     base: Url,
     http: reqwest::Client,
-    authenticated: bool,
+    /// The value of the `authorization` header. Event streams use a ticket instead.
+    credentials: Option<HeaderValue>,
 }
 impl ApiClient {
     pub fn new(config: ConnectionConfig) -> ApiResult<Self> {
@@ -123,22 +129,22 @@ impl ApiClient {
         {
             return Err(ApiError::InvalidConnection);
         }
-        let authenticated = !config.token.is_empty();
-        if authenticated && !safe_credentials(&base) {
-            return Err(ApiError::UnsafeCredentialTransport);
-        }
-        let mut headers = HeaderMap::new();
-        if authenticated {
+        let mut credentials = None;
+        if !config.token.is_empty() {
+            if !safe_credentials(&base) {
+                return Err(ApiError::UnsafeCredentialTransport);
+            }
             let mut value = HeaderValue::from_str(&format!("Bearer {}", config.token))
                 .map_err(|_| ApiError::InvalidConnection)?;
             value.set_sensitive(true);
-            headers.insert(AUTHORIZATION, value);
+            credentials = Some(value);
         }
         let http = reqwest::Client::builder()
-            .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
+            // Only HTTP/1.1 can turn a request into a WebSocket.
+            .http1_only()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()
@@ -146,7 +152,7 @@ impl ApiClient {
         Ok(Self {
             base,
             http,
-            authenticated,
+            credentials,
         })
     }
     fn url(&self, path: &[&str]) -> ApiResult<Url> {
@@ -164,12 +170,27 @@ impl ApiClient {
         query: &[(&str, String)],
         body: Option<Value>,
     ) -> ApiResult<Vec<u8>> {
+        let limit = MAX_RESPONSE_BYTES;
+        self.request_bytes_within(limit, method, path, query, body)
+            .await
+    }
+    async fn request_bytes_within(
+        &self,
+        limit: usize,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, String)],
+        body: Option<Value>,
+    ) -> ApiResult<Vec<u8>> {
         let mut url = self.url(path)?;
         if !query.is_empty() {
             url.query_pairs_mut()
                 .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
         }
         let mut request = self.http.request(method, url);
+        if let Some(credentials) = &self.credentials {
+            request = request.header(AUTHORIZATION, credentials);
+        }
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -177,15 +198,12 @@ impl ApiClient {
         if !response.status().is_success() {
             return Err(read_http_error(response).await);
         }
-        if response
-            .content_length()
-            .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
-        {
+        if response.content_length().is_some_and(|n| n > limit as u64) {
             return Err(ApiError::ResponseTooLarge);
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| ApiError::Network)? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            if bytes.len().saturating_add(chunk.len()) > limit {
                 return Err(ApiError::ResponseTooLarge);
             }
             bytes.extend_from_slice(&chunk);
@@ -353,7 +371,43 @@ impl ApiClient {
         self.request(Method::PUT, &["v1", "threads", id], &[], Some(json!(patch)))
             .await
     }
-    /// The protocol has no thread deletion endpoint; archiving goes through `update_thread`.
+    /// Copies a thread, up to and including the run `through` if it is given.
+    pub async fn fork_thread(&self, id: &str, through: Option<&str>) -> ApiResult<Thread> {
+        let path = ["v1", "threads", id, "fork"];
+        let body = json!({"through_run_id": through});
+        self.request(Method::POST, &path, &[], Some(body)).await
+    }
+    /// Reads a thread as a document that another server can import, such as to go on with it there.
+    pub async fn export_thread(&self, id: &str) -> ApiResult<Value> {
+        let path = ["v1", "threads", id, "export"];
+        let bytes = self
+            .request_bytes_within(MAX_EXPORT_BYTES, Method::GET, &path, &[], None)
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|_| ApiError::InvalidResponse)
+    }
+    /// Stores an exported thread, or extends the one that is there. Without `resource_id` it stays
+    /// with the resource it had.
+    pub async fn import_thread(
+        &self,
+        export: Value,
+        resource_id: Option<&str>,
+    ) -> ApiResult<Thread> {
+        let query: Vec<_> = resource_id
+            .map(|id| ("resource_id", id.to_owned()))
+            .into_iter()
+            .collect();
+        let path = ["v1", "threads", "import"];
+        self.request(Method::POST, &path, &query, Some(export))
+            .await
+    }
+    /// Deletes a thread for good, with its messages and runs; `update_thread` can archive it instead.
+    pub async fn delete_thread(&self, id: &str) -> ApiResult<bool> {
+        self.delete_bool(&["v1", "threads", id]).await
+    }
+    /// Deletes everything about a resource, often a user: its threads, notes and documents.
+    pub async fn delete_resource(&self, id: &str) -> ApiResult<bool> {
+        self.delete_bool(&["v1", "resources", id]).await
+    }
     /// Summarizes the older part of a thread now; the server must have compaction configured.
     pub async fn compact_thread(&self, id: &str) -> ApiResult<CompactResult> {
         self.post(&["v1", "threads", id, "compact"], json!({}))
@@ -990,8 +1044,8 @@ impl ApiClient {
         id: &str,
         stream: &str,
         query: &[(&str, String)],
-    ) -> ApiResult<WebSocketStream<MaybeTlsStream<TcpStream>>> {
-        let ticket = if self.authenticated {
+    ) -> ApiResult<WebSocketStream<reqwest::Upgraded>> {
+        let ticket = if self.credentials.is_some() {
             #[derive(Deserialize)]
             struct Ticket {
                 ticket: String,
@@ -1005,31 +1059,43 @@ impl ApiClient {
             None
         };
         let mut url = self.url(&["v1", "runs", id, stream, "ws"])?;
-        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
-        url.set_scheme(scheme)
-            .map_err(|_| ApiError::InvalidConnection)?;
         for (key, value) in query {
             url.query_pairs_mut().append_pair(key, value);
         }
         if let Some(ticket) = ticket {
             url.query_pairs_mut().append_pair("ticket", &ticket);
         }
-        Ok(tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio_tungstenite::connect_async_with_config(
-                url.as_str(),
-                Some(
-                    WebSocketConfig::default()
-                        .max_message_size(Some(MAX_RESPONSE_BYTES))
-                        .max_frame_size(Some(MAX_RESPONSE_BYTES)),
-                ),
-                false,
-            ),
-        )
-        .await
-        .map_err(|_| ApiError::WebSocket)?
-        .map_err(|_| ApiError::WebSocket)?
-        .0)
+        let stream = tokio::time::timeout(Duration::from_secs(10), self.upgrade(url))
+            .await
+            .map_err(|_| ApiError::WebSocket)??;
+        let limits = WebSocketConfig::default()
+            .max_message_size(Some(MAX_RESPONSE_BYTES))
+            .max_frame_size(Some(MAX_RESPONSE_BYTES));
+        Ok(WebSocketStream::from_raw_socket(stream, Role::Client, Some(limits)).await)
+    }
+
+    /// Opens a WebSocket with the HTTP client, so that both check certificates in the same way. A
+    /// second TLS setup would also have to choose between the cryptography libraries of a program that
+    /// links more than one.
+    async fn upgrade(&self, url: Url) -> ApiResult<reqwest::Upgraded> {
+        let key = generate_key();
+        let response = self
+            .http
+            .get(url)
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", &key)
+            .send()
+            .await
+            .map_err(|_| ApiError::WebSocket)?;
+        let accepted = response.headers().get("sec-websocket-accept");
+        if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS
+            || accepted.is_none_or(|it| it != derive_accept_key(key.as_bytes()).as_str())
+        {
+            return Err(ApiError::WebSocket);
+        }
+        response.upgrade().await.map_err(|_| ApiError::WebSocket)
     }
 }
 /// One chunk of live output from a running tool call.
@@ -1040,7 +1106,7 @@ pub struct ToolProgress {
     pub text: String,
 }
 pub struct ProgressSocket {
-    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    socket: WebSocketStream<reqwest::Upgraded>,
     run_id: String,
 }
 impl ProgressSocket {
@@ -1185,7 +1251,7 @@ async fn read_http_error(mut response: reqwest::Response) -> ApiError {
 }
 
 pub struct EventSocket {
-    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    socket: WebSocketStream<reqwest::Upgraded>,
     run_id: String,
     cursor: u64,
 }
@@ -2420,7 +2486,7 @@ mod tests {
         assert_ne!(first.children[0].origin, second.children[0].origin);
         assert!(server.await.unwrap()[1].path.contains("after_cursor=chi-1"));
     }
-    async fn read_request(socket: &mut TcpStream) -> Captured {
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Captured {
         let mut bytes = Vec::new();
         let boundary = loop {
             let mut chunk = [0; 4096];
@@ -2458,7 +2524,7 @@ mod tests {
             body,
         }
     }
-    async fn reply(socket: &mut TcpStream, status: u16, body: &Value, extra: &str) {
+    async fn reply(socket: &mut tokio::net::TcpStream, status: u16, body: &Value, extra: &str) {
         let bytes = body.to_string();
         socket.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{bytes}", bytes.len()).as_bytes()).await.unwrap();
     }
@@ -2530,6 +2596,22 @@ mod tests {
             context_window: None,
             request_context: None,
         }
+    }
+
+    /// A program can link two cryptography libraries for TLS, as this workspace does with all
+    /// features. Following a run on an HTTPS server used to panic there.
+    #[tokio::test]
+    async fn an_encrypted_event_stream_fails_without_a_panic() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = ApiClient::new(ConnectionConfig {
+            base_url: format!("https://{}", listener.local_addr().unwrap()),
+            token: String::new(),
+        })
+        .unwrap();
+        let server = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
+        let result = client.socket("run", 0).await;
+        assert!(matches!(result, Err(ApiError::WebSocket)));
+        server.await.unwrap();
     }
 
     #[test]

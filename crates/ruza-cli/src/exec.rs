@@ -21,9 +21,12 @@ use std::{
 use tokio::sync::mpsc;
 
 pub struct ExecOptions {
-    pub prompt: String,
+    /// Text, or parts with pictures.
+    pub prompt: Value,
     pub agent: Option<String>,
     pub json: bool,
+    /// Whether the reply is JSON for a program, which is printed alone.
+    pub structured: bool,
     /// Continue an existing session instead of starting a new one.
     pub thread_id: Option<String>,
     pub context_window: Option<ContextWindow>,
@@ -55,7 +58,7 @@ pub async fn run(client: ApiClient, options: ExecOptions) -> ExitCode {
     let worker = Worker::new(client.clone(), tx)
         .with_context_window(options.context_window)
         .with_budget(budget);
-    tokio::spawn(worker.clone().bootstrap());
+    tokio::spawn(worker.clone().bootstrap(false));
 
     let approval_input = select_approval_input(options.stdin_consumed);
     let interactive = !matches!(approval_input, ApprovalInput::None);
@@ -129,7 +132,7 @@ pub async fn run(client: ApiClient, options: ExecOptions) -> ExitCode {
                         kind: "agent",
                         id: chosen,
                     },
-                    input: Value::String(options.prompt.clone()),
+                    input: options.prompt.clone(),
                 });
             }
             AppEvent::RunStarted(run) => run_id = Some(run.id),
@@ -166,6 +169,8 @@ pub async fn run(client: ApiClient, options: ExecOptions) -> ExitCode {
                     if let Ok(line) = serde_json::to_string(&event) {
                         let _ = writeln!(out, "{line}");
                     }
+                } else if options.structured && event.event_type.starts_with("text-") {
+                    // Only the checked reply at the end is for the program that reads it.
                 } else {
                     render(
                         &event.run_id,
@@ -264,6 +269,9 @@ pub async fn run(client: ApiClient, options: ExecOptions) -> ExitCode {
                     print_usage(&client, run_id.as_deref()).await;
                 }
                 return match status.as_str() {
+                    "success" if options.structured && !options.json => {
+                        print_reply(&client, run_id.as_deref(), &mut out).await
+                    }
                     "success" => ExitCode::SUCCESS,
                     other => {
                         match error {
@@ -287,6 +295,21 @@ pub async fn run(client: ApiClient, options: ExecOptions) -> ExitCode {
         }
     }
     ExitCode::FAILURE
+}
+
+async fn print_reply(client: &ApiClient, run_id: Option<&str>, out: &mut impl Write) -> ExitCode {
+    let run = match run_id {
+        Some(id) => client.run(id).await.map_err(|error| error.to_string()),
+        None => Err("the run has no ID".into()),
+    };
+    match run {
+        Ok(run) if writeln!(out, "{}", run.output).is_ok() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("error: cannot read the reply: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Prints what the run used. Older servers cannot say, which must not fail the command.
@@ -560,6 +583,7 @@ mod tests {
             prompt: "write out.txt".into(),
             agent: None,
             json: true,
+            structured: false,
             thread_id: None,
             context_window: None,
             notices: Vec::new(),

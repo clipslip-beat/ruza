@@ -69,6 +69,9 @@ pub struct ServeArgs {
     /// Environment variable holding the bearer token clients must send.
     #[arg(long)]
     pub token_env: Option<String>,
+    /// JSON file naming people with tokens of their own, who see only their own sessions.
+    #[arg(long, value_name = "FILE", requires = "token_env")]
+    pub users: Option<PathBuf>,
     /// JSON file containing webhook bindings.
     #[arg(long)]
     pub webhooks: Option<PathBuf>,
@@ -110,6 +113,10 @@ pub struct ServeArgs {
     /// clients that may call them.
     #[arg(long)]
     pub a2a: Option<PathBuf>,
+    /// JSON file that connects an agent to a bot on Feishu or Lark.
+    #[cfg(feature = "feishu")]
+    #[arg(long, value_name = "FILE")]
+    pub feishu: Option<PathBuf>,
     /// Workflow IDs exposed over MCP HTTP at `/mcp`; repeatable.
     #[cfg(feature = "mcp")]
     #[arg(long = "mcp-workflow")]
@@ -262,6 +269,14 @@ pub async fn run(args: ServeArgs) -> Result<(), BoxError> {
     if token.as_deref() == Some("") {
         return Err("the access token must not be empty".into());
     }
+    let users = match &args.users {
+        Some(path) => {
+            let data = std::fs::read(path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            parse_users(&data, |name| std::env::var(name).ok())?
+        }
+        None => Vec::new(),
+    };
     let webhooks = match &args.webhooks {
         Some(path) => {
             let data = std::fs::read(path).map_err(|_| "cannot read webhook configuration")?;
@@ -468,6 +483,26 @@ pub async fn run(args: ServeArgs) -> Result<(), BoxError> {
             scope: Default::default(),
         })?;
     }
+    #[cfg(feature = "feishu")]
+    let feishu = match &args.feishu {
+        Some(path) => {
+            let data = std::fs::read(path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            let (channel, feishu) = parse_feishu(&data, |name| std::env::var(name).ok())?;
+            let agents = registry.catalog().agents;
+            if !agents.iter().any(|agent| agent.id == channel.target.id) {
+                return Err(format!(
+                    "the Feishu file names the agent {}, which is not served here",
+                    channel.target.id
+                )
+                .into());
+            }
+            let name = channel.name.clone();
+            registry.register_channel(channel, Arc::new(feishu.clone()))?;
+            Some((name, feishu))
+        }
+        None => None,
+    };
     let runtime = Arc::new(Runtime::open(&args.database, registry).await?);
     #[cfg(feature = "iroh")]
     if let Some(node) = &transport {
@@ -561,6 +596,7 @@ pub async fn run(args: ServeArgs) -> Result<(), BoxError> {
     };
     let config = ServerConfig {
         token,
+        users,
         webhooks,
         allowed_origin: args.allowed_origin,
         assets: args.assets,
@@ -584,13 +620,81 @@ pub async fn run(args: ServeArgs) -> Result<(), BoxError> {
     config.validate()?;
     let listener = TcpListener::bind(args.bind).await?;
     tracing::info!(target: "ruza_server", address = %listener.local_addr()?, "Ruza server started");
-    #[cfg(feature = "iroh")]
-    if let Some(transport) = transport {
-        ruza_server::serve_with_iroh(listener, runtime, config, transport).await?;
-        return Ok(());
+    let bot = {
+        let runtime = runtime.clone();
+        async move {
+            #[cfg(feature = "feishu")]
+            if let Some((name, feishu)) = feishu {
+                return feishu.listen(&runtime, &name).await;
+            }
+            let _ = runtime;
+            std::future::pending::<ruza::Result<()>>().await
+        }
+    };
+    let serving = {
+        let runtime = runtime.clone();
+        async move {
+            #[cfg(feature = "iroh")]
+            if let Some(transport) = transport {
+                return ruza_server::serve_with_iroh(listener, runtime, config, transport).await;
+            }
+            serve(listener, runtime, config).await
+        }
+    };
+    tokio::select! {
+        result = serving => Ok(result?),
+        // It ends by itself only if the platform refuses the app: say so instead of going on mute.
+        Err(error) = bot => {
+            runtime.shutdown(std::time::Duration::from_secs(10)).await?;
+            Err(error.into())
+        }
     }
-    serve(listener, runtime, config).await?;
-    Ok(())
+}
+
+#[cfg(feature = "feishu")]
+fn parse_feishu(
+    data: &[u8],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<
+    (
+        ruza::channels::ChannelConfig,
+        ruza::channels::feishu::Feishu,
+    ),
+    BoxError,
+> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        app_id: String,
+        app_secret_env: String,
+        agent: String,
+        /// `*` stands for everyone who can reach the bot.
+        allowed_senders: Vec<String>,
+        #[serde(default)]
+        approvers: Vec<String>,
+        /// The channel's name, which its conversations belong to.
+        #[serde(default = "default_name")]
+        name: String,
+        base_url: Option<String>,
+    }
+    fn default_name() -> String {
+        "feishu".into()
+    }
+    let file: File =
+        serde_json::from_slice(data).map_err(|error| format!("invalid Feishu file: {error}"))?;
+    let secret = lookup(&file.app_secret_env)
+        .ok_or_else(|| format!("no app secret in the variable {}", file.app_secret_env))?;
+    let mut config = ruza::channels::feishu::FeishuConfig::new(file.app_id, secret);
+    if !file.allowed_senders.iter().any(|sender| sender == "*") {
+        config = config.with_allowed_senders(file.allowed_senders);
+    }
+    if let Some(url) = file.base_url {
+        config = config.with_base_url(url);
+    }
+    let target = ruza::Target::new(ruza::TargetKind::Agent, file.agent);
+    let channel =
+        ruza::channels::ChannelConfig::new(file.name, target).with_approvers(file.approvers);
+    Ok((channel, ruza::channels::feishu::Feishu::new(config)?))
 }
 
 #[derive(serde::Deserialize)]
@@ -642,6 +746,28 @@ impl A2aFile {
         }
         Ok(config)
     }
+}
+
+fn parse_users(
+    data: &[u8],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<ruza_server::User>, BoxError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        name: String,
+        token_env: String,
+    }
+    let entries: Vec<Entry> =
+        serde_json::from_slice(data).map_err(|error| format!("invalid users file: {error}"))?;
+    entries
+        .into_iter()
+        .map(|entry| {
+            let token = lookup(&entry.token_env)
+                .ok_or_else(|| format!("no token in the variable {}", entry.token_env))?;
+            Ok(ruza_server::User::new(entry.name, token)?)
+        })
+        .collect()
 }
 
 fn parse_webhooks(
@@ -836,6 +962,57 @@ mod config_tests {
             "BOT_TOKEN" => Some("secret".into()),
             _ => None,
         })
+    }
+
+    #[cfg(feature = "feishu")]
+    #[test]
+    fn a_feishu_file_names_the_agent_and_who_may_use_it() {
+        let parse = |text: &str| {
+            parse_feishu(text.as_bytes(), |name| {
+                (name == "SECRET").then(|| "s3cret".to_owned())
+            })
+        };
+        let (channel, feishu) = parse(
+            r#"{"app_id":"cli_1","app_secret_env":"SECRET","agent":"ruza","allowed_senders":["ou_1"],"approvers":["ou_1"]}"#,
+        )
+        .unwrap();
+        assert_eq!((&*channel.name, &*channel.target.id), ("feishu", "ruza"));
+        assert_eq!(channel.approvers, ["ou_1"]);
+        let shown = format!("{feishu:?}");
+        assert!(
+            shown.contains("Some([\"ou_1\"])") && !shown.contains("s3cret"),
+            "{shown}"
+        );
+        let (_, open) = parse(
+            r#"{"app_id":"cli_1","app_secret_env":"SECRET","agent":"ruza","allowed_senders":["*"]}"#,
+        )
+        .unwrap();
+        assert!(format!("{open:?}").contains("allowed_senders: None"));
+        for wrong in [
+            // Who may write to the agent has to be said.
+            r#"{"app_id":"cli_1","app_secret_env":"SECRET","agent":"ruza"}"#,
+            r#"{"app_id":"cli_1","app_secret_env":"OTHER","agent":"ruza","allowed_senders":[]}"#,
+            r#"{"app_id":"cli_1","app_secret":"s3cret","agent":"ruza","allowed_senders":[]}"#,
+        ] {
+            assert!(parse(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn users_come_from_a_file_and_their_tokens_from_the_environment() {
+        let parse = |text: &str| {
+            parse_users(text.as_bytes(), |name| {
+                (name == "ANN").then(|| "secret".to_owned())
+            })
+        };
+        let users = parse(r#"[{"name":"ann","token_env":"ANN"}]"#).unwrap();
+        assert_eq!(users[0].resource_id(), "user:ann");
+        let missing = parse(r#"[{"name":"bob","token_env":"BOB"}]"#)
+            .err()
+            .unwrap();
+        assert!(missing.to_string().contains("BOB"));
+        // A token written into the file is a mistake worth stopping for.
+        assert!(parse(r#"[{"name":"ann","token":"secret"}]"#).is_err());
     }
 
     #[test]

@@ -136,108 +136,105 @@ fn split_credentials(pass_env: &[String]) -> (Vec<&'static str>, Vec<&'static st
 
 /// Tool version for a policy. The approval requirement is part of a tool's frozen definition, so
 /// each requirement gets its own version and switching policies never rewrites stored history.
+///
+/// The number goes up whenever a description or a schema changes: a store refuses a known version
+/// with other content, so without it nobody could open a project that an older release has used.
 pub fn tool_version(approval: bool) -> &'static str {
-    if approval { "1-approval" } else { "1" }
+    if approval { "2-approval" } else { "2" }
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct ReadFile {
-    /// File path, relative to the workspace root.
+    /// Relative to the workspace root.
     path: String,
-    /// 1-based line to start reading from.
+    /// First line to return, from 1.
     #[serde(default)]
     offset: Option<usize>,
-    /// Maximum number of lines to return (default 2000, maximum 5000).
+    /// Lines to return: 2000 by default, at most 5000.
     #[serde(default)]
     limit: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct ListDir {
-    /// Directory to list, relative to the workspace root; defaults to the root.
+    /// Defaults to the workspace root.
     #[serde(default)]
     path: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct FindFiles {
-    /// Glob pattern such as `**/*.rs` or `src/**/mod.rs`.
+    /// A glob such as `src/**/*.rs`.
     pattern: String,
-    /// Directory to search from; defaults to the workspace root.
+    /// Defaults to the workspace root.
     #[serde(default)]
     path: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct Search {
-    /// Regular expression (or literal substring when `literal` is true) matched against each line.
+    /// Regular expression, matched against each line.
     pattern: String,
-    /// File or directory to search; defaults to the workspace root.
+    /// File or directory; defaults to the workspace root.
     #[serde(default)]
     path: Option<String>,
-    /// Only search files matching this glob, such as `*.rs`.
+    /// Only files like `*.rs`.
     #[serde(default)]
     glob: Option<String>,
-    /// Match case-insensitively.
     #[serde(default)]
     case_insensitive: Option<bool>,
-    /// Treat `pattern` as a literal string rather than a regular expression.
+    /// Take `pattern` as plain text.
     #[serde(default)]
     literal: Option<bool>,
-    /// Number of surrounding context lines (`0..=10`) to include around each match.
+    /// Lines to show around each match, at most 10.
     #[serde(default)]
     context_lines: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct WriteFile {
-    /// File path, relative to the workspace root. Parent directories are created.
+    /// Relative to the workspace root; missing directories are created.
     path: String,
-    /// Complete new file content (up to 10 MiB).
+    /// At most 10 MiB.
     content: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct EditFile {
-    /// File path, relative to the workspace root.
+    /// Relative to the workspace root.
     path: String,
-    /// Exact text to replace, including indentation. Must be unique unless `replace_all` is set.
+    /// Must be unique unless `replace_all` is set.
     old_string: String,
-    /// Replacement text.
     new_string: String,
-    /// Replace every occurrence instead of requiring a unique match.
     #[serde(default)]
     replace_all: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct MultiEdit {
-    /// File path, relative to the workspace root.
+    /// Relative to the workspace root.
     path: String,
-    /// Ordered list of replacements applied sequentially and atomically to the file.
     edits: Vec<fs::FileEdit>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct WebFetch {
-    /// Absolute http or https URL pointing to a public host.
     url: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct WebSearch {
-    /// Search query terms.
     query: String,
-    /// Maximum number of search results to return (1..=20, default 8).
+    /// 8 by default, at most 20.
     #[serde(default)]
     max_results: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct Shell {
-    /// Command line run by `sh -c` (or `cmd /C` on Windows) in the workspace root.
+    /// Run by `sh -c`, or `cmd /C` on Windows.
     command: String,
-    /// Timeout in seconds (default 120, maximum 600).
+    /// 120 by default, at most 600.
     #[serde(default)]
     timeout_secs: Option<u64>,
 }
@@ -341,7 +338,7 @@ pub fn register_with(
         plain,
         Kind::Read,
         ReadFile,
-        "Read a text file. Returns numbered lines; use offset and limit (max 5000) to page through large files.",
+        "Read a text file as numbered lines. Page through large ones with offset and limit.",
         |ws, _run_id, input, _checkpoints| fs::read_file(
             &ws,
             &input.path,
@@ -362,7 +359,7 @@ pub fn register_with(
         plain,
         Kind::Read,
         FindFiles,
-        "Find files by glob pattern, including dotfiles while skipping .git and paths ignored by .gitignore.",
+        "Find files by name, with dotfiles but without .git and what .gitignore excludes.",
         |ws, _run_id, input, _checkpoints| fs::find_files(
             &ws,
             &input.pattern,
@@ -374,7 +371,7 @@ pub fn register_with(
         plain,
         Kind::Read,
         Search,
-        "Search file contents with a regular expression or literal string. Returns path:line: text for matches and optional surrounding context lines.",
+        "Search the contents of files. Returns the path of each file and below it `line: text` for each match.",
         |ws, _run_id, input, _checkpoints| fs::search_with_options(
             &ws,
             &input.pattern,
@@ -390,7 +387,7 @@ pub fn register_with(
         plain,
         Kind::Edit,
         WriteFile,
-        "Create a file or replace its whole content. Prefer edit_file or multi_edit for changes to existing files.",
+        "Create a file or replace all of it. To change part of a file, use edit_file or multi_edit.",
         |ws, run_id, input, checkpoints| {
             let cp = checkpoints.as_ref().map(|c| (c, run_id.as_str()));
             fs::write_file_with_checkpoint(&ws, &input.path, &input.content, cp)
@@ -401,7 +398,7 @@ pub fn register_with(
         plain,
         Kind::Edit,
         EditFile,
-        "Replace exact text in a file. Read the file first and copy old_string without line numbers, preserving whitespace.",
+        "Replace exact text in a file. Read the file first, and copy old_string with its whitespace but without line numbers.",
         |ws, run_id, input, checkpoints| {
             let cp = checkpoints.as_ref().map(|c| (c, run_id.as_str()));
             fs::edit_file_with_checkpoint(
@@ -419,7 +416,7 @@ pub fn register_with(
         plain,
         Kind::Edit,
         MultiEdit,
-        "Apply multiple ordered text replacements to a single file atomically in one step.",
+        "Replace several texts in one file, in order: all of them or none.",
         |ws, run_id, input, checkpoints| {
             let cp = checkpoints.as_ref().map(|c| (c, run_id.as_str()));
             fs::multi_edit_with_checkpoint(&ws, &input.path, &input.edits, cp)
@@ -430,7 +427,7 @@ pub fn register_with(
         shell_version,
         Kind::Command,
         Shell,
-        "Run a shell command in the workspace root and return its exit code and output. Use it to build, test, and inspect version control.",
+        "Run a command in the workspace root. Returns its exit code and output.",
         |ws, ctx, input, confinement| {
             let (sandbox, hidden_env) = &confinement;
             let report = |line: &str| ctx.progress(line);
@@ -452,7 +449,7 @@ pub fn register_with(
             plain,
             Kind::Network,
             WebFetch,
-            "Fetch a public web page or text document over http(s) and return it as plain text.",
+            "Fetch a public http(s) page or text document as plain text.",
             |_ws, ctx, input, _sandbox| web::fetch_cancellable(&input.url, ctx.cancelled()).await
         );
         async_tool!(
@@ -460,7 +457,7 @@ pub fn register_with(
             plain,
             Kind::Network,
             WebSearch,
-            "Search the web for documentation, error messages, or current references and return ranked titles, URLs, and snippets.",
+            "Search the web. Returns ranked titles, URLs and snippets.",
             |_ws, ctx, input, _sandbox| {
                 web::search_cancellable(&input.query, input.max_results, ctx.cancelled()).await
             }
@@ -517,19 +514,20 @@ pub fn coding_instructions_with(workspace: &Workspace, web: bool) -> String {
 
 fn base_instructions(workspace: &Workspace, web: bool) -> String {
     let web_bullet = if web {
-        "\n- When web_search and web_fetch are enabled, use them to look up external documentation and verify unfamiliar APIs."
+        "\n- Look up unfamiliar APIs with web_search and web_fetch instead of guessing."
     } else {
         ""
     };
     format!(
         "You are Ruza, a coding agent working in the user's project at {root} on {os}.\n\
          \n\
-         - Explore before changing anything: use list_dir, find_files, search and read_file.\n\
-         - Make focused changes with edit_file, or multi_edit when applying several edits to one file; use write_file only for new files or full rewrites.{web_bullet}\n\
-         - Use shell to build, test and inspect version control. Prefer non-interactive commands.\n\
-         - File changes and commands may need the user's approval. If a call is declined, do not retry it; ask how to proceed.\n\
-         - Paths are relative to the project root. Never try to reach files outside it.\n\
-         - Keep answers short and concrete. When you are done, summarize what changed and how it was verified.",
+         - Read code before you change it, and change only what the task needs.\n\
+         - Before you rename, move or remove something, search for its bare name: imports and docs use it too.\n\
+         - After a change, run what shows that it works, such as the tests or a command the user named, and fix what fails.\n\
+         - Count and calculate with shell, not in your head. Commands cannot ask for input.{web_bullet}\n\
+         - If the user declines a call, do not retry it; ask how to proceed.\n\
+         - Stay inside the project. Write paths relative to its root, not absolute.\n\
+         - Call tools without announcing them, and keep answers short. At the end, say what changed and which command showed that it works, or that you ran none.",
         root = workspace.root().display(),
         os = std::env::consts::OS,
     )
@@ -539,6 +537,29 @@ fn base_instructions(workspace: &Workspace, web: bool) -> String {
 mod tests {
     use super::*;
 
+    /// When this fails, a definition has changed: raise the number in [`tool_version`] if the one
+    /// there has been released, and then put the new fingerprint here.
+    #[test]
+    fn a_changed_definition_needs_a_new_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let mut registry = Registry::new();
+        let options = Options {
+            approval: ApprovalPolicy::OnRequest,
+            sandbox: Sandbox::Off,
+            checkpoints: None,
+            web: true,
+            pass_env: Vec::new(),
+        };
+        register_with(&mut registry, &workspace, &options).unwrap();
+        let mut tools = registry.catalog().tools;
+        tools.sort_by(|a, b| a.id.cmp(&b.id));
+        assert!(tools.iter().all(|tool| tool.version.starts_with('2')));
+        let definitions = serde_json::to_string(&tools).unwrap();
+        let fingerprint = skills::fnv1a(definitions.as_bytes());
+        assert_eq!(fingerprint, 12_587_497_915_507_899_007, "{definitions}");
+    }
+
     #[test]
     fn project_instructions_are_included_and_bounded() {
         let dir = tempfile::tempdir().unwrap();
@@ -546,7 +567,7 @@ mod tests {
         assert!(project_instructions(&workspace).is_none());
         std::fs::write(dir.path().join("RUZA.md"), "Use tabs.").unwrap();
         assert!(coding_instructions(&workspace).ends_with("follow them:\n\nUse tabs."));
-        assert!(coding_instructions(&workspace).contains("multi_edit"));
+        assert!(coding_instructions(&workspace).contains("which command showed that it works"));
         assert!(coding_instructions_with(&workspace, true).contains("web_search"));
         assert!(!coding_instructions_with(&workspace, false).contains("web_search"));
         std::fs::write(
@@ -579,7 +600,7 @@ mod tests {
             shell.unwrap().version.clone()
         };
         let hidden = shell_version(&[]);
-        assert_eq!(hidden, "1-approval-workspace-write");
+        assert_eq!(hidden, "2-approval-workspace-write");
         // Names Ruza does not hide change nothing.
         assert_eq!(shell_version(&["PATH"]), hidden);
         assert_eq!(

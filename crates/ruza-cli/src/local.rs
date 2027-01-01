@@ -28,13 +28,27 @@ pub const REVIEWER_AGENT_ID: &str = "ruza-reviewer";
 /// Model label used when `--offline` is enabled.
 pub const OFFLINE_MODEL_ID: &str = "scripted/offline";
 
-pub const DEFAULT_MAX_STEPS: usize = 100;
+/// Long tasks take hundreds of model calls; this only stops one that never ends.
+pub const DEFAULT_MAX_STEPS: usize = 1_000;
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 8192;
 pub const DEFAULT_MAX_SUBAGENTS: usize = 8;
 pub const MAX_SUBAGENTS_LIMIT: usize = ruza::MAX_CONCURRENT_LOCAL_CHILDREN;
 
 const SUBAGENT_MAX_STEPS: usize = 24;
+/// What the model reads about the subagents, by alias.
+const SUBAGENT_DESCRIPTIONS: [(&str, &str); 2] = [
+    (
+        "explorer",
+        "Fast read-only subagent: maps modules, traces calls, answers questions about the code.",
+    ),
+    (
+        "reviewer",
+        "Read-only subagent: looks for bugs, broken invariants, edge cases and regressions in changes.",
+    ),
+];
 const MAX_CONCURRENT_TOOLS: usize = 8;
+/// How often a reply that does not fit its schema is sent back to the model.
+const MAX_OUTPUT_RETRIES: usize = 2;
 /// Per model call; long replies from slow providers need more than the SDK default.
 const STEP_TIMEOUT_MS: u64 = 300_000;
 /// A long task should outlast a passing rate limit: five retries back off for about half a minute.
@@ -89,6 +103,8 @@ pub struct AgentSettings {
     pub fallback_models: Vec<String>,
     /// Let the session model title new sessions after their first reply (off unless set).
     pub titles: bool,
+    /// JSON Schema that the final reply of the coding agents has to fit.
+    pub output_schema: Option<serde_json::Value>,
 }
 
 impl AgentSettings {
@@ -117,6 +133,7 @@ impl AgentSettings {
             fallback_models: Vec::new(),
             // Interactive sessions opt in; a shared server does not spend tokens on titles unasked.
             titles: false,
+            output_schema: None,
             ruza_home: None,
         }
     }
@@ -348,6 +365,20 @@ fn model_identity(model: &AgentModel) -> String {
     }
 }
 
+/// Stands for everything a model is told about the tools named in `only`, or about all tools. An
+/// agent's stored definition holds its tools' definitions, so its version has to change with them:
+/// with a release of Ruza, or when an MCP server describes a tool in other words. Otherwise the
+/// sessions of the project could not be opened any more.
+fn definitions_digest(catalog: &ruza::Catalog, only: Option<&[String]>) -> String {
+    let mut text = String::new();
+    for tool in &catalog.tools {
+        if only.is_none_or(|ids| ids.contains(&tool.id)) {
+            text.push_str(&serde_json::to_string(tool).unwrap_or_default());
+        }
+    }
+    format!("{:016x}", fnv1a(text.as_bytes()))
+}
+
 fn explorer_instructions(workspace: &Workspace) -> String {
     format!(
         "You are Ruza Explorer, a fast read-only codebase exploration specialist working in {root} on {os}.\n\
@@ -383,11 +414,7 @@ fn main_coding_instructions(
     if subagents {
         let cap = max_subagents.clamp(1, MAX_SUBAGENTS_LIMIT);
         instructions.push_str(&format!(
-            "\n\nSpecialist subagents:\n\
-             - `delegate_explorer`: fast read-only specialist (`read_file`, `list_dir`, `find_files`, `search`) for mapping unfamiliar modules, tracing call chains and answering codebase questions.\n\
-             - `delegate_reviewer`: read-only code review specialist for auditing changes, invariants, edge cases and regressions.\n\
-             - Subagents start with an isolated context and see only the `input` text you pass; include exact file paths, symbols and questions.\n\
-             - When investigating independent modules or questions, spawn multiple `delegate_explorer` / `delegate_reviewer` calls in parallel in a single turn (up to {cap} concurrent subagents)."
+            "\n\nSubagents see only the `input` you pass: include exact paths, symbols and questions. Ask independent questions in parallel, up to {cap} at once."
         ));
     }
     instructions
@@ -511,6 +538,7 @@ pub async fn register_coding_agents(
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
+        let tools_digest = definitions_digest(&registry.catalog(), Some(&read_only_tools));
         let mut bindings = Vec::with_capacity(2);
         for (alias, subagent_id, subagent_instructions) in [
             (
@@ -525,7 +553,7 @@ pub async fn register_coding_agents(
             ),
         ] {
             let sub_fingerprint = format!(
-                "{subagent_id}\n{}\n{}\n{:?}\n{}\n{}\n{}\n{}\n{subagent_instructions}",
+                "{subagent_id}\n{}\n{}\n{:?}\n{}\n{}\n{}\n{}\n{tools_digest}\n{subagent_instructions}",
                 primary_budget.max_input_tokens,
                 model_identity(&default_model),
                 settings.temperature,
@@ -612,16 +640,23 @@ pub async fn register_coding_agents(
     }
 
     let mut tools_fingerprint = format!(
-        "{}|skills:{skill_fingerprint}",
+        "{}|skills:{skill_fingerprint}|definitions:{}",
         if code_mode {
             format!("{}|{code_mode_identity}", tools.join(","))
         } else {
             tools.join(",")
-        }
+        },
+        definitions_digest(&registry.catalog(), None),
     );
     if !settings.pass_env.is_empty() {
         tools_fingerprint.push_str("|env:");
         tools_fingerprint.push_str(&settings.pass_env.join(","));
+    }
+    if settings.subagents {
+        tools_fingerprint.push_str(&format!("|subagents:{SUBAGENT_DESCRIPTIONS:?}"));
+    }
+    if let Some(schema) = &settings.output_schema {
+        tools_fingerprint.push_str(&format!("|output:{schema}"));
     }
     // Fallbacks resolve like the session model; ones that cannot be reached are reported, not fatal.
     let mut fallbacks = Vec::new();
@@ -674,7 +709,7 @@ pub async fn register_coding_agents(
                 tools_fingerprint,
             );
             let version = format!("{:016x}", fnv1a(fingerprint.as_bytes()));
-            let definition = AgentDefinition::new(id.clone(), version.clone(), routed.clone())
+            let mut definition = AgentDefinition::new(id.clone(), version.clone(), routed.clone())
                 .with_instructions(agent_instructions.clone())
                 .with_tools(tools.clone())
                 .with_delegates(delegates.clone())
@@ -683,6 +718,16 @@ pub async fn register_coding_agents(
                 .with_model_settings(model_settings.clone())
                 .with_context_budget(budget)
                 .with_fallback_models(agent_fallbacks.iter().map(|(_, routed)| routed.clone()));
+            if settings.subagents {
+                for (alias, description) in SUBAGENT_DESCRIPTIONS {
+                    definition = definition.with_delegate_description(alias, description);
+                }
+            }
+            if let Some(schema) = &settings.output_schema {
+                definition =
+                    definition.with_structured_output(ruza::StructuredOutput::new(schema.clone()));
+                definition.ruza_max_output_retries = MAX_OUTPUT_RETRIES;
+            }
             registry
                 .register_agent(definition)
                 .map_err(|error| format!("cannot register the agent for {model}: {error}"))?;
@@ -755,6 +800,14 @@ fn summary_selection(context: &serde_json::Value) -> ruza::Result<AgentSelection
     })
 }
 
+/// Creates the missing directories so that only this user can enter them.
+fn create_private(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(path)
+}
+
 /// A running in-process server and the client connected to it.
 pub struct LocalServer {
     pub client: ApiClient,
@@ -766,7 +819,7 @@ pub struct LocalServer {
 impl LocalServer {
     pub async fn start(database: &Path, registry: Registry) -> Result<Self, String> {
         if let Some(parent) = database.parent() {
-            std::fs::create_dir_all(parent)
+            create_private(parent)
                 .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
         }
         let runtime = Runtime::open(database, registry).await.map_err(|error| {
@@ -821,7 +874,7 @@ impl LocalServer {
     /// inspection and administration.
     pub async fn start_admin(database: &Path) -> Result<Self, String> {
         if let Some(parent) = database.parent() {
-            std::fs::create_dir_all(parent)
+            create_private(parent)
                 .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
         }
         let runtime = Runtime::open_admin(database).await.map_err(|error| {
@@ -845,6 +898,32 @@ impl LocalServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_described_in_other_words_changes_the_digest() {
+        let digest = |description: &str, only: Option<&[String]>| {
+            let mut registry = Registry::new();
+            for id in ["a", "b"] {
+                registry
+                    .register_tool::<serde_json::Value, serde_json::Value, _>(
+                        id,
+                        "1",
+                        false,
+                        |_, input| Ok(input),
+                    )
+                    .unwrap();
+            }
+            registry.describe_tool("a", "1", description).unwrap();
+            definitions_digest(&registry.catalog(), only)
+        };
+        assert_eq!(digest("Reads.", None), digest("Reads.", None));
+        assert_ne!(digest("Reads.", None), digest("Reads a file.", None));
+        let only = ["b".to_owned()];
+        assert_eq!(
+            digest("Reads.", Some(&only)),
+            digest("Writes.", Some(&only))
+        );
+    }
 
     #[cfg(feature = "code-mode-wasm")]
     #[tokio::test]

@@ -101,6 +101,7 @@ Its Cargo features:
 | `code-mode` | yes | JavaScript Code Mode on the built-in QuickJS engine (`--code-mode`) |
 | `wasm` | no | WebAssembly plugin tools (`--wasm-plugin-dir`, `[wasm_plugins]`) |
 | `code-mode-wasm` | no | Code Mode on a WebAssembly component (`--code-mode-wasm`); implies `code-mode` and `wasm` |
+| `feishu` | yes | A bot on Feishu or Lark with `serve --feishu` |
 | `iroh` | no | Peer-authenticated QUIC: `serve --iroh`, `remote`, `sync`, `iroh-id`, `agent-binding`, remote agents |
 
 ## Building with the SDK
@@ -223,7 +224,7 @@ runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into
 | `with_response_cache` | Reuse the reply to an identical request that led to a successful run, for a set time: no tokens, but tools and reviews run as usual. Kept apart per thread resource (often a user) unless `ResponseCache::shared` |
 | `with_fallback_models` | Models tried in order when a call fails before any output is published |
 | `with_tool_search` | Advertise only always-on tools and `search_tools`; tools a search returns become callable from the next step |
-| `with_delegates` | Let the agent hand tasks to child agents (`Registry::local_delegate_binding`, or remote over iroh) |
+| `with_delegates` | Let the agent hand tasks to child agents (`Registry::local_delegate_binding`, or remote over iroh); `with_delegate_description` tells the model what each is for |
 
 - `AgentModel::router("provider/model")` uses the same providers as the CLI; `AgentModel::Scripted`
   replays fixed turns for tests.
@@ -328,6 +329,15 @@ Limits: concurrency up to 1024, loops up to 100000 iterations, retries up to 100
   `add_observation`, `list_observations`, and `prune_observations`.
 - **Titles**: `Registry::set_thread_titles(ThreadTitleConfig::new(model_ref))` titles threads after
   their first successful turn. Only placeholder titles are replaced; a title a person chose stays.
+- **Forking a thread**: `Runtime::fork_thread` copies a thread, or only what happened up to a
+  given run, so that both can go on in different ways. The original stays as it is.
+- **Moving a thread**: `Runtime::export_thread` returns a thread as one JSON document with its
+  messages, notes, and ended runs, and `import_thread` stores it in another workspace, where the
+  next run reads the same conversation ([example](#move-a-session-to-a-server-and-back)).
+- **Deletion**: `Runtime::delete_thread` removes a thread for good: its messages, notes, documents,
+  and runs, with the work those runs started. `delete_resource` removes everything about a resource,
+  for example one user. Both fail, and remove nothing, while a run has not ended. The freed space in
+  the database file is overwritten; backups that an upgrade left next to it are yours to delete.
 - **Recall**: `register_message_recall` and `register_semantic_recall` retrieve earlier messages or
   documents by similarity and freeze the hits when the run is admitted. Message recall compares the
   first 16 KiB of each message. Hits that do not fit are left out: `max_chars` of the policy limits
@@ -389,8 +399,18 @@ runtime
   `decide_channel_approval` accepts an answer only from them, in that conversation. Approvals that a
   delegated child agent waits for are not sent yet.
 
-Ruza has no adapters for particular platforms yet. The [module
-documentation](https://docs.rs/ruza/latest/ruza/channels/) has a complete example.
+The `feishu` feature has an adapter for Feishu and Lark, `ruza::channels::feishu::Feishu`. It receives
+messages over the platform's long connection, so the bot needs no public address:
+
+```rust
+let feishu = Feishu::new(FeishuConfig::new(app_id, app_secret).with_allowed_senders(["ou_7d8a6e"]))?;
+registry.register_channel(ChannelConfig::new("feishu", target), Arc::new(feishu.clone()))?;
+let runtime = Runtime::open("bot.sqlite", registry).await?;
+feishu.listen(&runtime, "feishu").await?;
+```
+
+[`ruza serve --feishu`](#a-bot-on-feishu-or-lark) does the same without code. For other platforms, the
+[module documentation](https://docs.rs/ruza/latest/ruza/channels/) has a complete example.
 
 ### Evaluations
 
@@ -482,9 +502,9 @@ let run = client.start(StartRequest { /* request_id, thread_id, target, input, �
 let mut events = client.socket(&run.id, 0).await?;           // resume later from events.cursor()
 ```
 
-`ServerConfig` also takes webhooks, a browser origin, static assets, an embedder for retrieval,
-MCP exports, and an OTLP endpoint. `ruza-tui` is a library too: the `ruza` interface runs
-against any `/v1` server.
+`ServerConfig` also takes [users](#several-users), webhooks, a browser origin, static assets, an
+embedder for retrieval, MCP exports, and an OTLP endpoint. `ruza-tui` is a library too: the `ruza`
+interface runs against any `/v1` server.
 
 ### Observability
 
@@ -515,6 +535,7 @@ println!("{} input tokens, cost {:?}", usage.total.input_tokens, usage.total.cos
 | Crate | Feature | Enables |
 |---|---|---|
 | `ruza` | `mcp` | MCP client and server (`ruza::mcp`) |
+| `ruza` | `feishu` | Feishu and Lark as a channel (`ruza::channels::feishu`) |
 | `ruza` | `iroh` | Peer-to-peer transport and cross-process delegation (`ruza::network`) |
 | `ruza` | `otel` | OpenTelemetry OTLP trace export |
 | `ruza` | `code-mode` | JavaScript Code Mode on QuickJS |
@@ -532,6 +553,7 @@ is a typed client for all of it.
 - **Auth.** Send `Authorization: Bearer <token>` when the server has a token (always required off
   loopback). Browsers cannot set headers on WebSockets: `POST /v1/ws-tickets` with
   `{"run_id": …}` returns a single-use ticket valid for 30 seconds; connect with `?ticket=…`.
+  [Users](#several-users) have tokens of their own and see only their own threads.
 - **Errors** are `{"error":{"code":…,"message":…}}`. A reused `request_id` with a different request
   returns 409, input that fails a schema returns 422. A second run on a busy thread returns 409
   `thread_busy`, a history that cannot fit the context budget 422 `context_budget_exceeded`, and a
@@ -543,7 +565,7 @@ is a typed client for all of it.
 | Area | Endpoints |
 |---|---|
 | Catalog | `GET /v1/catalog`, `GET /v1/definitions/{kind}/{id}/versions[/{version}]` |
-| Threads | `GET,POST /v1/threads`, `GET,PUT /v1/threads/{id}`, `GET /v1/threads/{id}/messages`, `POST /v1/threads/{id}/compact` |
+| Threads | `GET,POST /v1/threads`, `GET,PUT,DELETE /v1/threads/{id}`, `GET /v1/threads/{id}/messages`, `POST /v1/threads/{id}/compact`, `POST /v1/threads/{id}/fork`, `GET /v1/threads/{id}/export`, `POST /v1/threads/import`, `DELETE /v1/resources/{id}` (everything about a user or other resource) |
 | Thread inbox | `GET,POST /v1/threads/{id}/inbox`, `POST /v1/threads/{id}/inbox/{inbox_id}/cancel` |
 | Runs | `GET,POST /v1/runs` (body: `request_id`, `thread_id`, `target`, `input`, optional `budget`, `request_context`), `GET /v1/runs/{id}`, `GET /v1/runs/suspended`, `POST /v1/runs/{id}/cancel`, `GET /v1/runs/{id}/nodes` |
 | Approvals | `GET /v1/runs/{id}/approvals`, `POST /v1/runs/{id}/tool-calls/{call_id}/approve`, `POST /v1/runs/{id}/tool-calls/{call_id}/decline` (`{"reason": …}`) |
@@ -590,9 +612,11 @@ ruza --server https://agents.example.com    # any ruza client; reads RUZA_TOKEN
 | Flags | Purpose |
 |---|---|
 | `--database`, `--bind`, `--token-env` | Storage (default `ruza.db`), listen address (default `127.0.0.1:4111`), and the bearer token's environment variable; a non-loopback address requires a token |
+| `--users FILE` | People with their own tokens and threads ([below](#several-users)) |
 | `--allowed-origin`, `--assets` | Allow one browser origin, and serve a directory of static files next to the API |
 | `--model`, `--base-url`, `--cd`, `--approval` | Serve the coding agent on a project directory |
 | `--code-mode`, `--code-mode-wasm`, `--wasm-plugin-dir` | Code Mode and WebAssembly plugin tools |
+| `--feishu FILE` | A bot on Feishu or Lark ([below](#a-bot-on-feishu-or-lark)) |
 | `--webhooks FILE` | External event endpoints ([below](#trigger-a-run-from-an-external-event)) |
 | `--background-workflow TOOL=WORKFLOW@VERSION`, `--background-agents FILE` | Tools that start background work ([SDK guide](#background-workflows-and-remote-agents)) |
 | `--observation-memory`, `--observation-model`, `--reflection-model` | Conversation notes for agents ([Memory](#memory)) |
@@ -601,6 +625,71 @@ ruza --server https://agents.example.com    # any ruza client; reads RUZA_TOKEN
 | `--openai-embedding-model` | Embeddings for the document and retrieval endpoints |
 | `--otlp-endpoint` | Export traces to an OpenTelemetry collector |
 | `--iroh` and `--iroh-*`, `--agent-export`, `--agent-allow`, `--print-ticket` | [Peers over iroh](#peers-over-iroh) |
+
+### Several users
+
+`ruza serve --users users.json` gives each person a token of their own next to the server's:
+
+```json
+[{"name":"ann","token_env":"ANN_TOKEN"},{"name":"bob","token_env":"BOB_TOKEN"}]
+```
+
+Ann's threads, notes, and documents belong to the resource `user:ann`. With her token she can start
+and follow runs, approve their tool calls, and delete her data; anything of Bob's answers 404 as if
+it did not exist. Everything else in the API needs the server's own token (`--token-env`, required
+here), which still reaches all threads. In your own server, set `ServerConfig::users`.
+
+Users share the agents that the server offers and what those agents can touch, so do not give people
+who must not see each other's files an agent with file or shell tools on one directory. There are no
+quotas per user.
+
+### Move a session to a server and back
+
+Start on your laptop, go on at a server that has more time or more access, and take the result home:
+
+```sh
+export RUZA_TOKEN=…    # yours on that server
+ruza sessions export thr_… | ruza --server https://agents.example.com sessions import -
+ruza --server https://agents.example.com resume thr_…
+ruza --server https://agents.example.com sessions export thr_… | ruza sessions import -
+```
+
+The session keeps its ID, so an import extends the copy that is already there. If both copies went
+on, the import is refused and changes nothing. Only finished work moves: end or cancel a run first.
+Files stay where they are, so move those with Git, and so do documents added for retrieval. An
+export holds what tools returned, so treat the file like the session itself.
+
+### A bot on Feishu or Lark
+
+`ruza serve --feishu bot.json` lets people talk to an agent in a chat. The server connects to the
+platform, so it needs no public address:
+
+```json
+{
+  "app_id": "cli_a1b2c3",
+  "app_secret_env": "FEISHU_APP_SECRET",
+  "agent": "ruza",
+  "allowed_senders": ["ou_7d8a6e"],
+  "approvers": ["ou_7d8a6e"]
+}
+```
+
+1. In the [developer console](https://open.feishu.cn/app), create a custom app with the bot capability
+   and the permissions `im:message:send_as_bot`, `im:message.p2p_msg:readonly` and, for groups,
+   `im:message.group_at_msg:readonly`.
+2. Start the server with the app's secret in `FEISHU_APP_SECRET`. `agent` is the ID of an agent that it
+   serves: `ruza` is the coding agent of `--model`.
+3. In the console, choose the long connection for events and for callbacks, subscribe to
+   `im.message.receive_v1` and `card.action.trigger`, and publish a version.
+
+People are named by their open ID (`ou_…`), which differs from app to app. To find yours, start with
+an empty `allowed_senders` and write to the bot: the log names whom it ignored. `"*"` allows everyone
+who can reach the bot; the coding agent shows them any file of its project. Tools that need approval
+ask in the chat, and only `approvers` can answer.
+
+In a group, the bot answers when it is mentioned. Every chat and every topic is a conversation of its
+own, and `/new` starts it over. The bot reads text, not pictures or files. For Lark, add
+`"base_url": "https://open.larksuite.com"`.
 
 ### Trigger a run from an external event
 
@@ -716,7 +805,7 @@ Every command:
 | `ruza [PROMPT]` | Interactive session in the current project (optionally sends a first prompt) |
 | `ruza exec [PROMPT]` | One non-interactive run; reply on stdout, activity on stderr ([details](#scripting-with-exec)) |
 | `ruza resume [ID]` | Reopen the latest session, or a specific `thr_…` session |
-| `ruza sessions [list\|rename\|archive]` | List, rename, or archive this project's sessions (`--json` for scripts) |
+| `ruza sessions [rename\|archive\|fork\|export\|import\|delete]` | List, rename, archive, copy, [move](#move-a-session-to-a-server-and-back), or delete this project's sessions (`--json` for scripts) |
 | `ruza resolve [RUN] [CALL]` | Inspect and reconcile calls whose outcome is unknown after a crash |
 | `ruza doctor` | Check configuration, provider keys, OS sandbox, MCP setup, and the session store |
 | `ruza models` | List the models a provider or custom `--base-url` endpoint exposes |
@@ -779,6 +868,22 @@ Skills come from `.ruza/skills/` in the project and `~/.ruza/skills/` (the proje
 clash). The agent sees each name and description and reads the full text with the `load_skill` tool
 only when a task needs it. New sessions are titled by the session model after their first reply.
 
+### Prompts as slash commands
+
+A prompt you use often can live in a Markdown file. `.ruza/commands/review.md` in the project, or
+`~/.ruza/commands/review.md` for all projects, becomes `/review`, also in `ruza exec`:
+
+```markdown
+---
+description: Review the staged changes
+---
+Review the staged changes. Look at $ARGUMENTS first, and run the tests before you answer.
+```
+
+`$ARGUMENTS` is everything after the command, and `$1` to `$9` are single words (quote those with
+spaces). Without a placeholder, the arguments go at the end. The description is optional. Built-in
+commands keep their names, and the project wins over your home directory.
+
 ### Configuration reference
 
 Command-line flags override environment variables, which override `~/.ruza/config.toml`.
@@ -816,12 +921,12 @@ read_only = true
 | `web` | `true` | Offer the `web_fetch` and `web_search` tools |
 | `subagents` | `true` | Offer the read-only `explorer` and `reviewer` subagents |
 | `max_subagents` | `8` | Subagents running at once, `1..=32`; more wait for a free slot |
-| `max_steps` | `100` | Model calls per prompt, `1..=10000` |
+| `max_steps` | `1000` | Model calls per prompt, `1..=10000` |
 | `max_output_tokens` | `8192` | Output token limit per model call |
 | `context_tokens` | per model (`128000` if unknown) | Model context window; each request stays within it minus `max_output_tokens` |
 | `compact_at_tokens` | 25% of `context_tokens` (8192–120000) | Summarize older messages once this much history is unsummarized; `0` turns it off |
 | `fallback_models` | `[]` | `provider/model` list tried in order when the model fails before replying |
-| `titles` | `true` | Title new sessions with the session model after the first reply (`ruza serve` leaves this off) |
+| `titles` | `true` | Title new sessions with the session model after the first reply (`ruza exec` and `ruza serve` leave this off) |
 | `context_chars` | `400000` | History characters sent with each prompt |
 | `compact_at_chars` | 75% of `context_chars` | Client-side compaction, only for servers that cannot summarize themselves; `0` disables it |
 | `[mcp_servers.<name>]` | — | MCP tool servers ([details](#mcp-servers)) |
@@ -873,6 +978,8 @@ Type `/` in the composer for interactive commands:
 | `/new`, `/clear` | Start a fresh session |
 | `/resume` | Open the session picker to resume an earlier session |
 | `/model [id]` | List configured models or switch the active model |
+| `/image <path>` | Attach a picture to your next message |
+| `/fork [n]` | Continue in a copy of the session; `/fork 1` leaves out your last message and puts it back into the input to edit. Files stay as they are |
 | `/rename <title>` | Rename the current session |
 | `/undo` | Revert file changes from the last turn and inform the agent |
 | `/diff` | Display current workspace `git diff` output in the transcript |
@@ -923,8 +1030,8 @@ A completed call lets the run continue, which takes the agent it started with: t
 approval and sandbox options, and project instructions. If any of those changed, `--end` (in the
 TUI, `/resolve end`) records the result and ends the run. `--failed` ends it as well, unless a Code
 Mode script made the call: the script then receives the failure. The session accepts new prompts
-afterwards, but the agent does not see the calls of an ended run, so mention what happened if it
-matters.
+afterwards, and the agent is told what a run that failed or was canceled had already done: its tool
+calls, how each one ended, and which never ran.
 
 Every workspace file path is canonicalized to block path traversal and symlinks escaping the
 project root, and every edit records an undo checkpoint. `shell` executes inside an OS sandbox
@@ -1125,8 +1232,11 @@ cat task.md | ruza exec                                         # read prompt fr
 ruza exec --auto-edit "fix compiler warnings in src/"           # allow file edits without prompting
 ruza exec --full-auto --timeout 300 "run tests and fix bugs"    # non-interactive run with a 300 s timeout
 ruza exec --max-cost 0.50 "review the last commit"              # start no further model call after $0.50
+ruza exec --image shot.png "rebuild this page in index.html"    # PNG, JPEG, GIF or WebP, for models that read them
+ruza exec --output-schema bug.json "find the bug in src/parse.rs" | jq .line  # JSON that fits a schema, for scripts
 ruza exec --json "run the tests" > events.jsonl                 # stream every durable run event as JSONL
 ruza exec --session thr_0193… "now add unit tests for edge cases"
+ruza exec --session thr_0193… --fork "try it without the extra dependency"  # in a copy
 ```
 
 `exec` prompts for approvals when stdin is a terminal and declines them otherwise. Pressing

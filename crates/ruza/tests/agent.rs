@@ -49,6 +49,7 @@ fn registry(first: Arc<AtomicUsize>, second: Arc<AtomicUsize>) -> Registry {
             instructions: "test".into(),
             tools: vec!["first".into(), "second".into()],
             delegates: Vec::new(),
+            delegate_descriptions: Default::default(),
             max_steps: 3,
             model_settings: ruza::ModelSettings {
                 max_output_tokens: 1024,
@@ -175,6 +176,7 @@ async fn duplicate_call_ids_in_one_turn_are_rejected_before_effects() {
             instructions: String::new(),
             tools: vec!["first".into()],
             delegates: Vec::new(),
+            delegate_descriptions: Default::default(),
             max_steps: 2,
             model_settings: ruza::ModelSettings {
                 max_output_tokens: 1024,
@@ -256,6 +258,7 @@ async fn a_call_to_an_unlisted_tool_never_runs_and_the_model_can_go_on() {
             instructions: String::new(),
             tools: vec!["first".into()],
             delegates: Vec::new(),
+            delegate_descriptions: Default::default(),
             max_steps: 2,
             model_settings: ruza::ModelSettings {
                 max_output_tokens: 1024,

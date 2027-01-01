@@ -230,17 +230,24 @@ impl Runtime {
         run_id: &RunId,
         node_id: &str,
         pending: &str,
-        reviewed: &str,
+        reviewed: &super::AgentCheckpoint,
     ) -> Result<()> {
         let mut tx = self.write_tx().await?;
-        let accepted = sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=? AND run_id=? AND snapshot=?")
-            .bind(reviewed)
-            .bind(node_id)
-            .bind(run_id)
-            .bind(pending)
-            .execute(tx.db())
-            .await?;
-        if accepted.rows_affected() == 1 {
+        let unchanged: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agent_snapshots WHERE node_instance_id=? AND run_id=? AND snapshot=?)",
+        )
+        .bind(node_id)
+        .bind(run_id)
+        .bind(pending)
+        .fetch_one(tx.db())
+        .await?;
+        if unchanged {
+            let stored = super::checkpoint::store_agent_state(tx.db(), node_id, reviewed).await?;
+            sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=?")
+                .bind(stored)
+                .bind(node_id)
+                .execute(tx.db())
+                .await?;
             release_input(tx.db(), run_id, node_id).await?;
         }
         tx.commit().await

@@ -11,18 +11,23 @@ use rig_core::{
 
 use crate::{Error, Result};
 
-mod activity;
+pub(crate) mod activity;
 mod background;
+pub(crate) mod checkpoint;
 mod delegation;
 mod guardrail;
 pub(crate) mod helper;
 pub(crate) mod input_review;
 mod memory;
+mod repeats;
 pub(crate) mod response_cache;
 pub(crate) mod selection;
 pub(crate) mod step_summary;
+use checkpoint::{
+    CommittedState, RIG_VERSION, read_agent_state, reads_checkpoints_of, store_agent_state,
+};
 pub(crate) use delegation::CallKind;
-use delegation::delegate_input_schema;
+use delegation::{delegate_input_schema, delegate_parameters};
 use guardrail::{GuardrailState, ReviewPhase, ReviewState};
 
 /// Synthetic tool name for structured output; the pinned AgentRun value and the advertised request must match.
@@ -336,101 +341,6 @@ impl std::ops::DerefMut for AgentCheckpoint {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.state
     }
-}
-
-fn encode_agent_state(checkpoint: &AgentCheckpoint) -> Result<String> {
-    #[derive(serde::Serialize)]
-    struct Envelope<'a> {
-        format_version: u64,
-        state: &'a AgentRun,
-        step: &'a Option<AgentStepCheckpoint>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        guardrail: &'a Option<GuardrailState>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        context: &'a Option<crate::context::ContextState>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        unreviewed_input: &'a Option<serde_json::Value>,
-    }
-    Ok(serde_json::to_string(&Envelope {
-        format_version: if checkpoint.guardrail.is_some() { 3 } else { 2 },
-        state: &checkpoint.state,
-        step: &checkpoint.step,
-        guardrail: &checkpoint.guardrail,
-        context: &checkpoint.context,
-        unreviewed_input: &checkpoint.unreviewed_input,
-    })?)
-}
-
-/// The Rig release whose run states this build writes.
-const RIG_VERSION: &str = "0.47.2";
-
-/// Whether this build reads agent checkpoints started under a Rig release; see [`upgrade_run_state`].
-fn reads_checkpoints_of(rig_version: &str) -> bool {
-    matches!(rig_version, "0.46.0" | RIG_VERSION)
-}
-
-/// Rewrites a run state stored under Rig 0.46 (format 5) as format 7, so sessions that were waiting
-/// or interrupted continue after an upgrade.
-///
-/// Rig accepts only its own format number, but the two differ only while a model turn is parked before
-/// its next step, which includes every call that waits for approval or was interrupted. Format 7
-/// records which calls the output limit cut off; format 5 did not know and treated none as cut off,
-/// so an empty list keeps its behavior. Any other format is left for Rig to refuse.
-fn upgrade_run_state(state: &mut serde_json::Value) {
-    if state["format"] != 5 || state["state"].get("ResolvingToolCalls").is_some() {
-        return;
-    }
-    if let Some(turn) = state
-        .pointer_mut("/state/AwaitingAdvance")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        turn.remove("has_tool_calls");
-        turn.insert("cut_off".into(), serde_json::json!([]));
-    }
-    state["format"] = serde_json::json!(7);
-}
-
-fn decode_agent_state(value: &str) -> Result<AgentCheckpoint> {
-    let mut value: serde_json::Value = serde_json::from_str(value)?;
-    let version = value.get("format_version").and_then(|value| value.as_u64());
-    if !matches!(version, Some(1..=3)) {
-        return Err(Error::Conflict("incompatible agent snapshot format".into()));
-    }
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| Error::Conflict("incompatible agent snapshot format".into()))?;
-    // Parse once and move fields to avoid deep-cloning the full state; v1 still ignores `step` entirely.
-    let mut state = object
-        .remove("state")
-        .ok_or_else(|| Error::Conflict("agent snapshot is missing state".into()))?;
-    upgrade_run_state(&mut state);
-    let state = serde_json::from_value(state)?;
-    let step = if matches!(version, Some(2 | 3)) {
-        serde_json::from_value(object.remove("step").unwrap_or_default())?
-    } else {
-        None
-    };
-    let guardrail = if version == Some(3) {
-        Some(serde_json::from_value(
-            object
-                .remove("guardrail")
-                .ok_or_else(|| Error::Conflict("agent review checkpoint is missing".into()))?,
-        )?)
-    } else {
-        None
-    };
-    // Context fitting progress is optional in every format; older snapshots simply have none.
-    let context = match object.remove("context") {
-        Some(value) if !value.is_null() => Some(serde_json::from_value(value)?),
-        _ => None,
-    };
-    Ok(AgentCheckpoint {
-        state,
-        step,
-        guardrail,
-        context,
-        unreviewed_input: object.remove("unreviewed_input"),
-    })
 }
 
 impl EffectiveAgentRequest {
@@ -948,6 +858,8 @@ pub struct AgentDefinition {
     /// The model can only submit task text through `delegate_<alias>`; it cannot pick targets or escalate privileges.
     /// Delegation is single-level: delegated runs do not advertise these capabilities and cannot delegate further.
     pub delegates: Vec<crate::delegation::DelegateBinding>,
+    /// What each delegate is for, by alias; the model reads it to decide whom to ask.
+    pub delegate_descriptions: std::collections::BTreeMap<String, String>,
     pub max_steps: usize,
     /// Upper bound on unguarded read-only tools dispatched concurrently within one model turn.
     pub max_concurrent_tools: usize,
@@ -1117,6 +1029,7 @@ impl AgentDefinition {
             instructions: String::new(),
             tools: Vec::new(),
             delegates: Vec::new(),
+            delegate_descriptions: Default::default(),
             max_steps: 3,
             max_concurrent_tools: DEFAULT_MAX_CONCURRENT_TOOLS,
             model_settings: crate::ModelSettings::default(),
@@ -1156,6 +1069,17 @@ impl AgentDefinition {
     /// Tool approvals inside child runs remain independent; this grant does not allow recursive delegation or inherit parent permissions.
     pub fn with_delegates(mut self, delegates: Vec<crate::delegation::DelegateBinding>) -> Self {
         self.delegates = delegates;
+        self
+    }
+
+    /// Tells the model what the delegate `alias` is for. Without it the model knows only the name.
+    pub fn with_delegate_description(
+        mut self,
+        alias: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        self.delegate_descriptions
+            .insert(alias.into(), description.into());
         self
     }
 
@@ -1841,15 +1765,37 @@ where
     Ok(turn)
 }
 
+/// Removes blank lines at the end of what a model says before it calls a tool.
+///
+/// Templates of chat models add a line break of their own before a call. The model then sees one
+/// more blank line at every step and repeats that, until some write nothing but blank lines.
+fn drop_blank_ends(choice: &mut Vec<rig_core::message::AssistantContent>) {
+    use rig_core::message::AssistantContent::{Text, ToolCall};
+    if !choice.iter().any(|it| matches!(it, ToolCall(_))) {
+        return;
+    }
+    choice.retain_mut(|it| {
+        let Text(text) = it else { return true };
+        // What a provider wants back unchanged stays as it is.
+        if text.native.is_none() {
+            text.text.truncate(text.text.trim_end().len());
+        }
+        !text.text.is_empty() || text.native.is_some()
+    });
+}
+
 /// Takes in a model's reply. If it calls a tool the agent may not use, none of its calls run: the
 /// model reads why and can answer again. Returns a `ruza-tool-invalid` payload per refused call.
-fn accept_turn(state: &mut AgentRun, turn: ModelTurn) -> Result<Vec<serde_json::Value>> {
+fn accept_turn(state: &mut AgentRun, mut turn: ModelTurn) -> Result<Vec<serde_json::Value>> {
     const MAX_NAME_CHARS: usize = 128;
     const UNUSABLE: Error = Error::Provider {
         code: crate::ErrorCode::ProviderError,
         message: "model response cannot be processed or contains unauthorized tools",
     };
     let mut refused = Vec::new();
+    // The state keeps what it is given for every request of the run, and nothing reads this.
+    turn.raw = serde_json::Value::Null;
+    drop_blank_ends(&mut turn.choice);
     let mut outcome = state.model_response(turn).map_err(|_| UNUSABLE)?;
     while let ModelTurnOutcome::NeedsResolution(call) = outcome {
         let tool_id: String = call.tool_name.chars().take(MAX_NAME_CHARS).collect();
@@ -1949,6 +1895,9 @@ impl crate::Registry {
         if !agent.delegates.is_empty() {
             snapshot["delegates"] = serde_json::to_value(&agent.delegates)?;
         }
+        if !agent.delegate_descriptions.is_empty() {
+            snapshot["delegate_descriptions"] = serde_json::to_value(&agent.delegate_descriptions)?;
+        }
         if let Some(budget) = &agent.context_budget {
             snapshot["context_budget"] = serde_json::to_value(budget)?;
         }
@@ -2031,11 +1980,7 @@ impl crate::Runtime {
         {
             return Err(Error::Conflict("model request terminated".into()));
         }
-        let mut tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let mut tx = self.begin_write().await?;
         Self::save(
             &mut tx,
             &mut run,
@@ -2060,11 +2005,7 @@ impl crate::Runtime {
         use crate::runtime::{decode, encode};
         use rig_core::tool::{ToolExecutionError, ToolOutput, ToolResult};
         use sqlx::Row;
-        let mut tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let mut tx = self.begin_write().await?;
         let row = sqlx::query("SELECT input,tool_id,version FROM calls WHERE id=? AND run_id=? AND node_instance_id=? AND status='started' AND current_attempt_id=?")
             .bind(call_id).bind(&run.id).bind(node_id).bind(attempt_id).fetch_optional(&mut *tx).await?
             .ok_or_else(|| Error::Conflict("working memory tool attempt has changed".into()))?;
@@ -2186,7 +2127,7 @@ impl crate::Runtime {
             ));
         }
         sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=? AND run_id=?")
-            .bind(encode_agent_state(state)?)
+            .bind(store_agent_state(&mut tx, node_id, state).await?)
             .bind(node_id)
             .bind(&run.id)
             .execute(&mut *tx)
@@ -2243,6 +2184,11 @@ fn is_multimodal_part_array(parts: &[serde_json::Value]) -> bool {
         }) || parts
             .iter()
             .any(|part| part.get("type").and_then(|v| v.as_str()) == Some("image")))
+}
+
+/// Whether a run could read this as something that a person said earlier.
+pub(crate) fn is_readable_input(value: &serde_json::Value) -> bool {
+    user_message_from_value(value).is_ok()
 }
 
 fn user_message_from_value(value: &serde_json::Value) -> Result<Message> {
@@ -2370,6 +2316,8 @@ pub(crate) struct RestoredAgentTools {
 }
 
 struct VerifiedAgentScope {
+    /// What the run was started with, which never changes.
+    request: crate::StartRun,
     agent_id: String,
     agent_version: String,
     agent: AgentDefinition,
@@ -2498,8 +2446,14 @@ impl crate::Runtime {
                 crate::memory::compaction::SUMMARY_ROLE => {
                     history.extend(crate::memory::compaction::summary_messages(&message));
                 }
-                // Tool activity summaries are the agent's own notes about earlier turns.
-                "assistant" | activity::TOOL_ACTIVITY_ROLE => {
+                role @ ("assistant" | activity::TOOL_ACTIVITY_ROLE) => {
+                    if role == activity::TOOL_ACTIVITY_ROLE
+                        && !(agent.tools.is_empty() && agent.delegates.is_empty())
+                        && let Some(calls) = activity::call_messages(db, &message).await?
+                    {
+                        history.extend(calls);
+                        continue;
+                    }
                     let text = match message.content {
                         serde_json::Value::String(text) => text,
                         value => value.to_string(),
@@ -2569,7 +2523,7 @@ impl crate::Runtime {
             state.unreviewed_input = Some(input);
         }
         sqlx::query("INSERT INTO agent_snapshots (node_instance_id,run_id,agent_id,agent_version,rig_version,snapshot,turn) VALUES (?,?,?,?,?,?,0)")
-            .bind(&node.id).bind(&run.id).bind(agent_id).bind(version).bind(RIG_VERSION).bind(encode_agent_state(&state)?)
+            .bind(&node.id).bind(&run.id).bind(agent_id).bind(version).bind(RIG_VERSION).bind(store_agent_state(&mut *db, &node.id, &state).await?)
             .execute(&mut *db).await?;
         Ok(())
     }
@@ -2603,11 +2557,7 @@ impl crate::Runtime {
         if let Err(error) = &result {
             let _guard = self.inner.gate.lock().await;
             let mut run = self.get_run(run_id).await?;
-            let mut tx = self
-                .inner
-                .pool
-                .begin_with(crate::runtime::BEGIN_WRITE)
-                .await?;
+            let mut tx = self.begin_write().await?;
             let owned = owned_attempt.lock().unwrap().clone();
             let mut removed_owned = false;
             if let Some(attempt) = &owned {
@@ -2756,26 +2706,19 @@ impl crate::Runtime {
         use sqlx::Row;
         let mut guard = self.inner.gate.lock().await;
         let mut verified: Option<VerifiedAgentScope> = None;
+        let mut committed = CommittedState::default();
+        let mut message_sizes = crate::context::MessageSizes::default();
         loop {
-            let mut run = self.get_run(run_id).await?;
-            let stopping: Option<i64> =
-                sqlx::query_scalar("SELECT 1 FROM run_controls WHERE run_id=?")
-                    .bind(run_id)
-                    .fetch_optional(&self.inner.pool)
-                    .await?;
+            let (mut run, stopping) = self.get_run_and_stop(run_id).await?;
             if self.inner.shutdown.is_cancelled()
-                || stopping.is_some()
+                || stopping
                 || run.status == RunStatus::OutcomeUnknown
                 || !matches!(
                     run.status,
                     RunStatus::Waiting | RunStatus::Running | RunStatus::Suspended
                 )
             {
-                let mut tx = self
-                    .inner
-                    .pool
-                    .begin_with(crate::runtime::BEGIN_WRITE)
-                    .await?;
+                let mut tx = self.begin_write().await?;
                 // A stop may arrive after the candidate is saved; release this driver's review claim so draining does not wait on orphaned work.
                 let owned = owned_attempt.lock().unwrap().take();
                 if let Some(attempt) = owned {
@@ -2869,7 +2812,12 @@ impl crate::Runtime {
                     &agent.tool_result_processors,
                     crate::processors::ProcessorStage::ToolResult,
                 )?;
+                let request: String = sqlx::query_scalar("SELECT request FROM runs WHERE id=?")
+                    .bind(run_id)
+                    .fetch_one(&self.inner.pool)
+                    .await?;
                 verified = Some(VerifiedAgentScope {
+                    request: decode(&request)?,
                     agent_id: agent_id.clone(),
                     agent_version: agent_version.clone(),
                     agent,
@@ -2898,7 +2846,9 @@ impl crate::Runtime {
             if !reads_checkpoints_of(row.get(0)) {
                 return Err(Error::Conflict("incompatible Rig snapshot version".into()));
             }
-            let mut state = decode_agent_state(row.get(1))?;
+            let mut state = committed
+                .take(&mut *self.inner.pool.acquire().await?, node_id, row.get(1))
+                .await?;
             if has_output_step != state.guardrail.is_some() {
                 return Err(Error::Conflict(
                     "agent review definition does not match checkpoint".into(),
@@ -2935,12 +2885,13 @@ impl crate::Runtime {
                 {
                     return Ok(());
                 }
-                self.accept_agent_input(run_id, node_id, row.get(1), &encode_agent_state(&state)?)
+                self.accept_agent_input(run_id, node_id, row.get(1), &state)
                     .await?;
                 guard = self.inner.gate.lock().await;
                 continue;
             }
             let saved_turn: i64 = row.get(2);
+            committed.keep(row.get(1), state.clone());
             let step = state
                 .next_step()
                 .map_err(|e| Error::Internal(e.to_string()))?;
@@ -2962,16 +2913,12 @@ impl crate::Runtime {
                         || has_output_step
                         || agent.context_budget.is_some()
                     {
-                        let request_row = sqlx::query("SELECT request FROM runs WHERE id=?")
-                            .bind(run_id)
-                            .fetch_one(&self.inner.pool)
-                            .await?;
-                        let request: crate::StartRun = decode(request_row.get(0))?;
+                        let request = &verified_scope.request;
                         let mut context = ProcessorContext {
                             run_id: run_id.to_owned(),
                             node_instance_id: node_id.to_owned(),
                             stage: ProcessorStage::InputStep,
-                            request_context: request.request_context,
+                            request_context: request.request_context.clone(),
                         };
                         if state.step.as_ref().is_none_or(|step| step.turn != turn) {
                             let raw_messages = history
@@ -3014,16 +2961,16 @@ impl crate::Runtime {
                                 input,
                                 effective: None,
                             });
-                            // Commit InputStep first; later phase failures or restarts must not rerun committed phases.
-                            let mut tx = self
-                                .inner
-                                .pool
-                                .begin_with(crate::runtime::BEGIN_WRITE)
-                                .await?;
-                            sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=? AND run_id=?")
-                                .bind(encode_agent_state(&state)?).bind(node_id).bind(run_id)
-                                .execute(&mut *tx).await?;
-                            tx.commit().await?;
+                            // Commit InputStep first; later phase failures or restarts must not
+                            // rerun committed phases. Without such a processor there is nothing to
+                            // protect, and the attempt below stores the step.
+                            if has_input_step {
+                                let mut tx = self.begin_write().await?;
+                                sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=? AND run_id=?")
+                                    .bind(committed.store(&mut tx, node_id, &state).await?).bind(node_id).bind(run_id)
+                                    .execute(&mut *tx).await?;
+                                tx.commit().await?;
+                            }
                         }
                         let step = state.step.as_mut().ok_or_else(|| {
                             Error::Conflict("agent phase checkpoint is missing".into())
@@ -3096,7 +3043,7 @@ impl crate::Runtime {
                             Ok(Arc::new(ToolDefinition::new(
                                 name,
                                 description,
-                                tool.definition.input_schema.clone(),
+                                crate::schema::for_model(&tool.definition.input_schema),
                             )))
                         })
                         .collect::<Result<Vec<_>>>()?;
@@ -3115,8 +3062,11 @@ impl crate::Runtime {
                         defs.push(Arc::new(ToolDefinition::new(
                             ToolName::new(format!("delegate_{}", binding.alias))
                                 .map_err(|e| Error::Invalid(e.to_string()))?,
-                            format!("delegate task to {}", binding.alias),
-                            delegate_input_schema(),
+                            match agent.delegate_descriptions.get(&binding.alias) {
+                                Some(description) => description.clone(),
+                                None => format!("delegate task to {}", binding.alias),
+                            },
+                            delegate_parameters(),
                         )));
                     }
                     state.advertise_tools(turn, defs.clone());
@@ -3131,7 +3081,6 @@ impl crate::Runtime {
                             .and_then(|call| call.usage.input_tokens);
                         let history_len = state.input_chat_history().len();
                         let mut context = state.context.take().unwrap_or_default();
-                        context.calibrate(reported);
                         self.collect_step_summary(run_id, node_id, &mut context.summaries)
                             .await?;
                         let summarizer = self
@@ -3152,34 +3101,29 @@ impl crate::Runtime {
                         })?;
                         let mut instructions = effective.instructions.clone();
                         let mut messages = effective.messages.clone();
-                        let tool_defs = defs.clone();
-                        let static_context = documents
-                            .iter()
-                            .map(|document| document.text.clone())
-                            .collect::<Vec<_>>();
-                        let (instructions, messages, context, report, job) =
+                        let fixed = crate::context::FixedParts {
+                            tools: defs
+                                .iter()
+                                .map(|def| serde_json::to_string(&**def))
+                                .collect::<serde_json::Result<_>>()?,
+                            documents: documents
+                                .iter()
+                                .map(|document| document.text.clone())
+                                .collect(),
+                        };
+                        let mut sizes = std::mem::take(&mut message_sizes);
+                        let (instructions, messages, context, sizes, report, job) =
                             tokio::task::spawn_blocking(move || {
-                                let fixed = crate::context::count_tokens(&instructions)
-                                    + tool_defs
-                                        .iter()
-                                        .map(|def| {
-                                            serde_json::to_string(&**def)
-                                                .map(|text| crate::context::count_tokens(&text))
-                                                .unwrap_or_default()
-                                        })
-                                        .sum::<u64>()
-                                    + static_context
-                                        .iter()
-                                        .map(|text| crate::context::count_tokens(text))
-                                        .sum::<u64>();
                                 let untrimmed = summary_input.map(|_| messages.clone());
-                                let report = crate::context::fit(
+                                let report = crate::context::fit_step(
                                     &mut instructions,
                                     &mut messages,
                                     history_len,
-                                    fixed,
+                                    &fixed,
                                     &budget,
                                     &mut context,
+                                    &mut sizes,
+                                    reported,
                                 );
                                 let job = match (&report, summary_input, untrimmed) {
                                     (Ok(report), Some(max_input_tokens), Some(untrimmed)) => {
@@ -3194,10 +3138,11 @@ impl crate::Runtime {
                                     }
                                     _ => None,
                                 };
-                                (instructions, messages, context, report, job)
+                                (instructions, messages, context, sizes, report, job)
                             })
                             .await
                             .map_err(|_| Error::Internal("context fitting task failed".into()))?;
+                        message_sizes = sizes;
                         let report = report?;
                         effective.instructions = instructions;
                         effective.messages = messages;
@@ -3218,11 +3163,7 @@ impl crate::Runtime {
                     };
                     let attempt_id = typed_id(IdKind::Attempt);
                     let message_id = typed_id(IdKind::Message);
-                    let mut tx = self
-                        .inner
-                        .pool
-                        .begin_with(crate::runtime::BEGIN_WRITE)
-                        .await?;
+                    let mut tx = self.begin_write().await?;
                     let inserted = sqlx::query("INSERT OR IGNORE INTO agent_attempts (node_instance_id,run_id,attempt_id,message_id) VALUES (?,?,?,?)")
                         .bind(node_id).bind(run_id)
                         .bind(&attempt_id).bind(&message_id)
@@ -3237,7 +3178,7 @@ impl crate::Runtime {
                     sqlx::query(
                         "UPDATE agent_snapshots SET snapshot=?,turn=? WHERE node_instance_id=?",
                     )
-                    .bind(encode_agent_state(&state)?)
+                    .bind(committed.store(&mut tx, node_id, &state).await?)
                     .bind(turn as i64)
                     .bind(node_id)
                     .execute(&mut *tx)
@@ -3251,7 +3192,7 @@ impl crate::Runtime {
                     Self::save(&mut tx, &mut run, crate::EventKind::StepStart, step_payload)
                         .await?;
                     tx.commit().await?;
-                    self.wake();
+                    self.wake_run(&run);
                     let model_key = format!("model:{node_id}");
                     let model_context = self.begin_model(&model_key);
                     drop(guard);
@@ -3289,7 +3230,8 @@ impl crate::Runtime {
                     };
                     guard = self.inner.gate.lock().await;
                     let response = response?;
-                    run = self.get_run(run_id).await?;
+                    let stopped;
+                    (run, stopped) = self.get_run_and_stop(run_id).await?;
                     let attempt = sqlx::query(
                         "SELECT attempt_id FROM agent_attempts WHERE node_instance_id=?",
                     )
@@ -3301,18 +3243,8 @@ impl crate::Runtime {
                         return Ok(());
                     }
                     self.finish_tool(&model_key);
-                    let stopped: Option<i64> =
-                        sqlx::query_scalar("SELECT 1 FROM run_controls WHERE run_id=?")
-                            .bind(run_id)
-                            .fetch_optional(&self.inner.pool)
-                            .await?;
-                    if response.is_none() || self.inner.shutdown.is_cancelled() || stopped.is_some()
-                    {
-                        let mut tx = self
-                            .inner
-                            .pool
-                            .begin_with(crate::runtime::BEGIN_WRITE)
-                            .await?;
+                    if response.is_none() || self.inner.shutdown.is_cancelled() || stopped {
+                        let mut tx = self.begin_write().await?;
                         sqlx::query(
                             "DELETE FROM agent_attempts WHERE node_instance_id=? AND attempt_id=?",
                         )
@@ -3331,11 +3263,7 @@ impl crate::Runtime {
                         run.status,
                         RunStatus::Running | RunStatus::Suspended | RunStatus::OutcomeUnknown
                     ) {
-                        let mut tx = self
-                            .inner
-                            .pool
-                            .begin_with(crate::runtime::BEGIN_WRITE)
-                            .await?;
+                        let mut tx = self.begin_write().await?;
                         sqlx::query(
                             "DELETE FROM agent_attempts WHERE node_instance_id=? AND attempt_id=?",
                         )
@@ -3360,11 +3288,7 @@ impl crate::Runtime {
                         {
                             // Hooks see only the SDK's sanitized error projection; private provider records never cross this boundary.
                             // They run before the terminal error commit and must remain safely repeatable after a crash.
-                            let request_row = sqlx::query("SELECT request FROM runs WHERE id=?")
-                                .bind(run_id)
-                                .fetch_one(&self.inner.pool)
-                                .await?;
-                            let request: crate::StartRun = decode(request_row.get(0))?;
+                            let request = &verified_scope.request;
                             let Error::Provider { code, message } = &error else {
                                 unreachable!()
                             };
@@ -3372,7 +3296,7 @@ impl crate::Runtime {
                                 run_id: run_id.to_owned(),
                                 node_instance_id: node_id.to_owned(),
                                 stage: ProcessorStage::ApiError,
-                                request_context: request.request_context,
+                                request_context: request.request_context.clone(),
                             };
                             match processors.process_bounded(
                                 &context,
@@ -3397,16 +3321,12 @@ impl crate::Runtime {
                     } = response?;
                     if has_llm_response {
                         let llm_result = async {
-                            let request_row = sqlx::query("SELECT request FROM runs WHERE id=?")
-                                .bind(run_id)
-                                .fetch_one(&self.inner.pool)
-                                .await?;
-                            let request: crate::StartRun = decode(request_row.get(0))?;
+                            let request = &verified_scope.request;
                             let context = ProcessorContext {
                                 run_id: run_id.to_owned(),
                                 node_instance_id: node_id.to_owned(),
                                 stage: ProcessorStage::LlmResponse,
-                                request_context: request.request_context,
+                                request_context: request.request_context.clone(),
                             };
                             let projected = guardrail::project(&response)?;
                             let mut value = serde_json::to_value(&projected)?;
@@ -3489,13 +3409,9 @@ impl crate::Runtime {
                                 Error::Conflict("agent review checkpoint is missing".into())
                             })?
                             .phase = ReviewPhase::Reviewing(Box::new(review));
-                        let mut tx = self
-                            .inner
-                            .pool
-                            .begin_with(crate::runtime::BEGIN_WRITE)
-                            .await?;
+                        let mut tx = self.begin_write().await?;
                         sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=? AND run_id=?")
-                            .bind(encode_agent_state(&state)?).bind(node_id).bind(run_id).execute(&mut *tx).await?;
+                            .bind(committed.store(&mut tx, node_id, &state).await?).bind(node_id).bind(run_id).execute(&mut *tx).await?;
                         tx.commit().await?;
                         self.wake();
                         #[cfg(feature = "test-hooks")]
@@ -3525,13 +3441,10 @@ impl crate::Runtime {
                             return Err(error);
                         }
                     };
-                    let mut tx = self
-                        .inner
-                        .pool
-                        .begin_with(crate::runtime::BEGIN_WRITE)
-                        .await?;
+                    let mut tx = self.begin_write().await?;
+                    let stored = committed.store(&mut tx, node_id, &state).await?;
                     sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=?")
-                        .bind(encode_agent_state(&state)?)
+                        .bind(&stored)
                         .bind(node_id)
                         .execute(&mut *tx)
                         .await?;
@@ -3577,18 +3490,18 @@ impl crate::Runtime {
                         .await?;
                     }
                     tx.commit().await?;
+                    committed.keep(stored, state);
                     *owned_attempt.lock().unwrap() = None;
-                    self.wake();
+                    self.wake_run(&run);
                 }
                 AgentRunStep::CallTools { calls } => {
                     if calls.is_empty() {
                         return Err(Error::Internal("Rig returned an empty tool call".into()));
                     }
-                    let mut tx = self
-                        .inner
-                        .pool
-                        .begin_with(crate::runtime::BEGIN_WRITE)
-                        .await?;
+                    let mut tx = self.begin_write().await?;
+                    // Whether none of these calls has been seen before, so that nothing about them
+                    // needs to be looked up.
+                    let mut all_new = true;
                     let mut seen = std::collections::HashSet::new();
                     for (index, pending) in calls.iter().enumerate() {
                         let wire_id = match pending {
@@ -3601,17 +3514,16 @@ impl crate::Runtime {
                                 "duplicate tool call ID in the same turn".into(),
                             ));
                         }
-                        let exists = sqlx::query("SELECT call_id FROM agent_call_map WHERE node_instance_id=? AND turn=? AND rig_call_id=?").bind(node_id).bind(saved_turn).bind(&wire_id).fetch_optional(&mut *tx).await?;
-                        if exists.is_none() {
-                            let call_id = format!("{node_id}:{saved_turn}:{index}");
-                            sqlx::query("INSERT INTO agent_call_map (node_instance_id,run_id,turn,call_index,rig_call_id,call_id) VALUES (?,?,?,?,?,?)")
-                                .bind(node_id).bind(run_id)
-                                .bind(saved_turn).bind(index as i64)
-                                .bind(&wire_id)
-                                .bind(call_id)
-                                .execute(&mut *tx)
-                                .await?;
-                        }
+                        let added = sqlx::query("INSERT INTO agent_call_map (node_instance_id,run_id,turn,call_index,rig_call_id,call_id) VALUES (?,?,?,?,?,?) ON CONFLICT(node_instance_id,turn,rig_call_id) DO NOTHING")
+                            .bind(node_id)
+                            .bind(run_id)
+                            .bind(saved_turn)
+                            .bind(index as i64)
+                            .bind(&wire_id)
+                            .bind(format!("{node_id}:{saved_turn}:{index}"))
+                            .execute(&mut *tx)
+                            .await?;
+                        all_new &= added.rows_affected() == 1;
                     }
                     // Arguments that do not fit go back to the model before anything is recorded,
                     // put up for approval, or run. The rest of the turn follows in the next round.
@@ -3662,7 +3574,7 @@ impl crate::Runtime {
                         sqlx::query(
                             "UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=?",
                         )
-                        .bind(encode_agent_state(&state)?)
+                        .bind(committed.store(&mut tx, node_id, &state).await?)
                         .bind(node_id)
                         .execute(&mut *tx)
                         .await?;
@@ -3682,6 +3594,7 @@ impl crate::Runtime {
                             .iter()
                             .find(|b| format!("delegate_{}", b.alias) == tool_id)
                         {
+                            all_new = false;
                             let input = call.function.arguments_value();
                             crate::schema::validate(&delegate_input_schema(), &input)?;
                             let task = input["input"].as_str().ok_or_else(|| {
@@ -3740,6 +3653,7 @@ impl crate::Runtime {
                         if exists != 0 {
                             continue;
                         }
+                        all_new = false;
                         let input = call.function.arguments_value();
                         tool.validate_input(&input)?;
                         sqlx::query("INSERT INTO calls (id,run_id,step_index,tool_id,version,input,status,output,turn_id,call_index,node_instance_id) VALUES (?,?,?,?,?,?,'pending',NULL,?,?,?)")
@@ -3765,12 +3679,17 @@ impl crate::Runtime {
                         requested_approvals.push(approval);
                     }
                     let mut selected = None;
+                    let mut selected_index = 0;
                     let mut readonly_batch = Vec::new();
-                    for pending in calls {
+                    for (index, pending) in calls.into_iter().enumerate() {
                         match &pending {
                             PendingToolCall::Execute(exec) => {
-                                let status: Option<String> = sqlx::query_scalar("SELECT c.status FROM calls c JOIN agent_call_map m ON m.call_id=c.id WHERE m.node_instance_id=? AND m.turn=? AND m.rig_call_id=?")
-                                    .bind(node_id).bind(saved_turn).bind(exec.tool_call().id.to_string()).fetch_optional(&mut *tx).await?;
+                                let status: Option<String> = if all_new {
+                                    None
+                                } else {
+                                    sqlx::query_scalar("SELECT c.status FROM calls c JOIN agent_call_map m ON m.call_id=c.id WHERE m.node_instance_id=? AND m.turn=? AND m.rig_call_id=?")
+                                        .bind(node_id).bind(saved_turn).bind(exec.tool_call().id.to_string()).fetch_optional(&mut *tx).await?
+                                };
                                 if matches!(
                                     status.as_deref(),
                                     Some("pending" | "waiting_child" | "script_waiting")
@@ -3794,6 +3713,7 @@ impl crate::Runtime {
                                         });
                                 if selected.is_none() {
                                     selected = Some(pending.clone());
+                                    selected_index = index;
                                     if !is_eligible_readonly {
                                         break;
                                     }
@@ -3818,32 +3738,44 @@ impl crate::Runtime {
                             }
                         }
                     }
-                    Self::reconcile_agent_scope(&mut tx, run_id, node_id).await?;
-                    if selected.is_some() {
-                        // Approved calls, approval-free calls without ledger entries and malformed feedback are all runnable work.
-                        sqlx::query("UPDATE node_instances SET status=?,revision=revision+1,updated_at=? WHERE id=? AND status!=? AND status!=?")
+                    // One call goes on in this transaction until it is marked as started: nothing
+                    // happens outside before that, and every commit costs a flush to disk.
+                    let goes_on = readonly_batch.len() < 2
+                        && matches!(&selected, Some(PendingToolCall::Execute(_)));
+                    let status = if all_new
+                        && goes_on
+                        && !Self::other_work_matters(&mut tx, run_id, node_id).await?
+                    {
+                        // The node is marked as running together with the call.
+                        RunStatus::Running
+                    } else {
+                        Self::reconcile_agent_scope(&mut tx, run_id, node_id).await?;
+                        if selected.is_some() {
+                            // Approved calls, approval-free calls without ledger entries and malformed feedback are all runnable work.
+                            sqlx::query("UPDATE node_instances SET status=?,revision=revision+1,updated_at=? WHERE id=? AND status!=? AND status!=?")
                             .bind(encode(&crate::NodeStatus::Running)?).bind(now()).bind(node_id)
                             .bind(encode(&crate::NodeStatus::OutcomeUnknown)?).bind(encode(&crate::NodeStatus::Running)?)
                             .execute(&mut *tx).await?;
-                    }
-                    let unknown: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM calls WHERE run_id=? AND status='unknown'",
-                    )
-                    .bind(run_id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                    let running: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_instances WHERE run_id=? AND status=? AND kind IN (?,?)")
+                        }
+                        let unknown: i64 = sqlx::query_scalar(
+                            "SELECT COUNT(*) FROM calls WHERE run_id=? AND status='unknown'",
+                        )
+                        .bind(run_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        let running: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_instances WHERE run_id=? AND status=? AND kind IN (?,?)")
                         .bind(run_id).bind(encode(&crate::NodeStatus::Running)?).bind(encode(&crate::NodeKind::Agent)?).bind(encode(&crate::NodeKind::Tool)?).fetch_one(&mut *tx).await?;
-                    let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM child_invocations WHERE parent_run_id=? AND applied=0").bind(run_id).fetch_one(&mut *tx).await?;
-                    let manual: i64 = sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM calls WHERE run_id=? AND status IN ('pending','script_waiting')) + (SELECT COUNT(*) FROM child_invocations WHERE parent_run_id=? AND applied=0 AND json_extract(data,'$.snapshot.status')='suspended')").bind(run_id).bind(run_id).fetch_one(&mut *tx).await?;
-                    let status = if unknown > 0 {
-                        RunStatus::OutcomeUnknown
-                    } else if running > 0 {
-                        RunStatus::Running
-                    } else if manual > 0 || waiting == 0 {
-                        RunStatus::Suspended
-                    } else {
-                        RunStatus::Running
+                        let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM child_invocations WHERE parent_run_id=? AND applied=0").bind(run_id).fetch_one(&mut *tx).await?;
+                        let manual: i64 = sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM calls WHERE run_id=? AND status IN ('pending','script_waiting')) + (SELECT COUNT(*) FROM child_invocations WHERE parent_run_id=? AND applied=0 AND json_extract(data,'$.snapshot.status')='suspended')").bind(run_id).bind(run_id).fetch_one(&mut *tx).await?;
+                        if unknown > 0 {
+                            RunStatus::OutcomeUnknown
+                        } else if running > 0 {
+                            RunStatus::Running
+                        } else if manual > 0 || waiting == 0 {
+                            RunStatus::Suspended
+                        } else {
+                            RunStatus::Running
+                        }
                     };
                     let status_changed = run.status != status;
                     run.status = status.clone();
@@ -3865,8 +3797,13 @@ impl crate::Runtime {
                         )
                         .await?;
                     }
-                    tx.commit().await?;
-                    self.wake();
+                    let mut accepted = None;
+                    if goes_on {
+                        accepted = Some(tx);
+                    } else {
+                        tx.commit().await?;
+                        self.wake();
+                    }
                     let Some(pending) = selected else {
                         return Ok(());
                     };
@@ -3901,16 +3838,8 @@ impl crate::Runtime {
                             tool.validate_input(&input)?;
                             prepared_batch.push((wire_id, tool_id, tool, input));
                         }
-                        let mut tx = self
-                            .inner
-                            .pool
-                            .begin_with(crate::runtime::BEGIN_WRITE)
-                            .await?;
-                        let request_row = sqlx::query("SELECT request FROM runs WHERE id=?")
-                            .bind(run_id)
-                            .fetch_one(&mut *tx)
-                            .await?;
-                        let request: crate::StartRun = decode(request_row.get(0))?;
+                        let mut tx = self.begin_write().await?;
+                        let request = &verified_scope.request;
                         let mut claimed = Vec::with_capacity(prepared_batch.len());
                         let mut abort_claim_batch = false;
                         let claim_outcome: Result<()> = async {
@@ -4103,11 +4032,7 @@ impl crate::Runtime {
                         }
                         stop_err?;
                         run = self.get_run(run_id).await?;
-                        let mut tx = self
-                            .inner
-                            .pool
-                            .begin_with(crate::runtime::BEGIN_WRITE)
-                            .await?;
+                        let mut tx = self.begin_write().await?;
                         let snapshot: String = sqlx::query_scalar(
                             "SELECT snapshot FROM agent_snapshots WHERE node_instance_id=? AND run_id=?",
                         )
@@ -4115,7 +4040,7 @@ impl crate::Runtime {
                         .bind(run_id)
                         .fetch_one(&mut *tx)
                         .await?;
-                        state = decode_agent_state(&snapshot)?;
+                        state = committed.take(&mut tx, node_id, &snapshot).await?;
                         let AgentRunStep::CallTools {
                             calls: current_calls,
                         } = state.next_step().map_err(|_| {
@@ -4138,21 +4063,18 @@ impl crate::Runtime {
                             })
                             .collect::<std::collections::HashMap<_, _>>();
                         let processor_ctx = if has_tool_result {
-                            let req_row = sqlx::query("SELECT request FROM runs WHERE id=?")
-                                .bind(run_id)
-                                .fetch_one(&mut *tx)
-                                .await?;
-                            let req: crate::StartRun = decode(req_row.get(0))?;
+                            let req = &verified_scope.request;
                             Some(crate::processors::ProcessorContext {
                                 run_id: run_id.to_owned(),
                                 node_instance_id: node_id.to_owned(),
                                 stage: crate::processors::ProcessorStage::ToolResult,
-                                request_context: req.request_context,
+                                request_context: req.request_context.clone(),
                             })
                         } else {
                             None
                         };
                         let mut answers = Vec::new();
+                        let mut answered = None;
                         let mut has_unknown = false;
                         for (idx, item) in claimed.iter().enumerate() {
                             let row = sqlx::query(
@@ -4236,6 +4158,11 @@ impl crate::Runtime {
                                                     .into(),
                                             )
                                         })?;
+                                    let model_text = repeats::with_note(
+                                        state.messages(),
+                                        exec.tool_call(),
+                                        model_text,
+                                    );
                                     answers.push(
                                         exec.answer(ToolResult::success(ToolOutput::text(
                                             model_text,
@@ -4337,14 +4264,16 @@ impl crate::Runtime {
                             state
                                 .answer_all(answers)
                                 .map_err(|e| Error::Internal(e.to_string()))?;
+                            let stored = committed.store(&mut tx, node_id, &state).await?;
                             sqlx::query(
                                 "UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=? AND run_id=?",
                             )
-                            .bind(encode_agent_state(&state)?)
+                            .bind(&stored)
                             .bind(node_id)
                             .bind(run_id)
                             .execute(&mut *tx)
                             .await?;
+                            answered = Some(stored);
                         }
                         if has_unknown || aborted_by_stop || aborted_by_shutdown {
                             Self::reconcile_agent_scope(&mut tx, run_id, node_id).await?;
@@ -4359,6 +4288,9 @@ impl crate::Runtime {
                         if has_unknown || aborted_by_stop || aborted_by_shutdown {
                             return Ok(());
                         }
+                        if let Some(stored) = answered {
+                            committed.keep(stored, state);
+                        }
                         continue;
                     }
                     let exec = match pending {
@@ -4368,15 +4300,11 @@ impl crate::Runtime {
                             state
                                 .answer(call.answer(None))
                                 .map_err(|e| Error::Internal(e.to_string()))?;
-                            let mut tx = self
-                                .inner
-                                .pool
-                                .begin_with(crate::runtime::BEGIN_WRITE)
-                                .await?;
+                            let mut tx = self.begin_write().await?;
                             sqlx::query(
                                 "UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=?",
                             )
-                            .bind(encode_agent_state(&state)?)
+                            .bind(committed.store(&mut tx, node_id, &state).await?)
                             .bind(node_id)
                             .execute(&mut *tx)
                             .await?;
@@ -4405,14 +4333,28 @@ impl crate::Runtime {
                         .find(|tool| tool.definition.id == tool_id)
                         .ok_or_else(|| Error::Conflict("tool not in snapshot".into()))?
                         .clone();
-                    let map = sqlx::query("SELECT call_id FROM agent_call_map WHERE node_instance_id=? AND turn=? AND rig_call_id=?").bind(node_id).bind(saved_turn).bind(wire_id).fetch_one(&self.inner.pool).await?;
-                    let call_id: crate::CallId = map.get(0);
-                    let existing = sqlx::query(
-                        "SELECT version,input,status,output,tool_id,kind FROM calls WHERE id=?",
-                    )
-                    .bind(&call_id)
-                    .fetch_optional(&self.inner.pool)
-                    .await?;
+                    let mut tx = match accepted.take() {
+                        Some(tx) => tx,
+                        None => self.begin_write().await?,
+                    };
+                    let (call_id, existing) = if all_new {
+                        let call_id = format!("{node_id}:{saved_turn}:{selected_index}");
+                        (crate::CallId::from(call_id), None)
+                    } else {
+                        let call_id: crate::CallId = sqlx::query_scalar("SELECT call_id FROM agent_call_map WHERE node_instance_id=? AND turn=? AND rig_call_id=?")
+                            .bind(node_id)
+                            .bind(saved_turn)
+                            .bind(wire_id)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                        let existing = sqlx::query(
+                            "SELECT version,input,status,output,tool_id,kind FROM calls WHERE id=?",
+                        )
+                        .bind(&call_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        (call_id, existing)
+                    };
                     #[cfg(feature = "code-mode")]
                     let mut resumed_script = false;
                     #[cfg(not(feature = "code-mode"))]
@@ -4434,21 +4376,20 @@ impl crate::Runtime {
                         let status: String = row.get(2);
                         if status == "completed" {
                             let output: serde_json::Value = decode(row.get(3))?;
-                            let model_text = tool.format_model_output(&output)?;
+                            let model_text = repeats::with_note(
+                                state.messages(),
+                                exec.tool_call(),
+                                tool.format_model_output(&output)?,
+                            );
                             state
                                 .answer(
                                     exec.answer(ToolResult::success(ToolOutput::text(model_text))),
                                 )
                                 .map_err(|e| Error::Internal(e.to_string()))?;
-                            let mut tx = self
-                                .inner
-                                .pool
-                                .begin_with(crate::runtime::BEGIN_WRITE)
-                                .await?;
                             sqlx::query(
                                 "UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=?",
                             )
-                            .bind(encode_agent_state(&state)?)
+                            .bind(committed.store(&mut tx, node_id, &state).await?)
                             .bind(node_id)
                             .execute(&mut *tx)
                             .await?;
@@ -4462,15 +4403,12 @@ impl crate::Runtime {
                             resumed_script = true;
                         }
                         if status != "approved" && !resumed_script {
+                            tx.commit().await?;
+                            self.wake();
                             return Ok(());
                         }
                     } else {
                         tool.validate_input(&input)?;
-                        let mut tx = self
-                            .inner
-                            .pool
-                            .begin_with(crate::runtime::BEGIN_WRITE)
-                            .await?;
                         let call_index: i64 = call_id
                             .rsplit(':')
                             .next()
@@ -4492,7 +4430,6 @@ impl crate::Runtime {
                             .bind(call_index).bind(node_id)
                             .execute(&mut *tx)
                             .await?;
-                        tx.commit().await?;
                     }
                     tool.validate_input(&input)?;
                     let background_target =
@@ -4500,23 +4437,18 @@ impl crate::Runtime {
                             let target = tool.background_workflow.clone().ok_or_else(|| {
                                 Error::Internal("background workflow target is missing".into())
                             })?;
+                            // This reads through another connection, which must not be waited for
+                            // while holding the write lock.
+                            tx.commit().await?;
                             let snapshot = self
                                 .workflow_definition_snapshot(&target.id, &target.version)
                                 .await?;
+                            tx = self.begin_write().await?;
                             Some((target, snapshot))
                         } else {
                             None
                         };
-                    let mut tx = self
-                        .inner
-                        .pool
-                        .begin_with(crate::runtime::BEGIN_WRITE)
-                        .await?;
-                    let request_row = sqlx::query("SELECT request FROM runs WHERE id=?")
-                        .bind(run_id)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                    let request: crate::StartRun = decode(request_row.get(0))?;
+                    let request = &verified_scope.request;
                     tool.validate_request_context(&request.request_context)?;
                     let tool_attempt = if resumed_script {
                         let attempt: String = sqlx::query_scalar("UPDATE calls SET status='started' WHERE id=? AND status='script_ready' AND current_attempt_id IS NOT NULL RETURNING current_attempt_id")
@@ -4525,20 +4457,22 @@ impl crate::Runtime {
                         attempt
                     } else {
                         let attempt = typed_id(IdKind::Attempt);
-                        let claimed = sqlx::query("UPDATE calls SET status='started',attempt_no=attempt_no+1,current_attempt_id=? WHERE id=? AND status='approved'")
-                            .bind(&attempt).bind(&call_id).execute(&mut *tx).await?;
-                        if claimed.rows_affected() != 1 {
-                            return Err(Error::Conflict("tool call state has changed".into()));
-                        }
+                        let attempt_no: i64 = sqlx::query_scalar("UPDATE calls SET status='started',attempt_no=attempt_no+1,current_attempt_id=? WHERE id=? AND status='approved' RETURNING attempt_no")
+                            .bind(&attempt)
+                            .bind(&call_id)
+                            .fetch_optional(&mut *tx)
+                            .await?
+                            .ok_or_else(|| {
+                                Error::Conflict("tool call state has changed".into())
+                            })?;
                         self.reserve_budget_in_tx(&mut tx, &run.id, 0, 1, 0, Some(0))
                             .await?;
-                        sqlx::query("INSERT INTO tool_attempts(call_id,attempt_id,attempt_no,status,error,next_retry_at) SELECT id,?,attempt_no,'started',NULL,NULL FROM calls WHERE id=?")
-                            .bind(&attempt).bind(&call_id).execute(&mut *tx).await?;
-                        let attempt_no: i64 =
-                            sqlx::query_scalar("SELECT attempt_no FROM calls WHERE id=?")
-                                .bind(&call_id)
-                                .fetch_one(&mut *tx)
-                                .await?;
+                        sqlx::query("INSERT INTO tool_attempts(call_id,attempt_id,attempt_no,status,error,next_retry_at) VALUES (?,?,?,'started',NULL,NULL)")
+                            .bind(&call_id)
+                            .bind(&attempt)
+                            .bind(attempt_no)
+                            .execute(&mut *tx)
+                            .await?;
                         Self::save(
                             &mut tx,
                             &mut run,
@@ -4595,7 +4529,7 @@ impl crate::Runtime {
                             .bind(&call_id).bind(&tool_attempt).execute(&mut *tx).await?;
                         Self::sync_attempt(&mut tx, &call_id, status, error.as_ref()).await?;
                         sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=? AND run_id=?")
-                            .bind(encode_agent_state(&state)?).bind(node_id).bind(run_id)
+                            .bind(committed.store(&mut tx, node_id, &state).await?).bind(node_id).bind(run_id)
                             .execute(&mut *tx).await?;
                         Self::save(
                             &mut tx,
@@ -4690,11 +4624,7 @@ impl crate::Runtime {
                             if tool.execution == crate::registry::ToolExecution::CodeMode
                                 && crate::code_mode::is_approval_pending(&error) =>
                         {
-                            let mut tx = self
-                                .inner
-                                .pool
-                                .begin_with(crate::runtime::BEGIN_WRITE)
-                                .await?;
+                            let mut tx = self.begin_write().await?;
                             let changed = sqlx::query("UPDATE calls SET status='script_waiting' WHERE id=? AND status='started' AND current_attempt_id=?")
                                 .bind(&call_id).bind(&tool_attempt).execute(&mut *tx).await?;
                             if changed.rows_affected() != 1 {
@@ -4722,11 +4652,7 @@ impl crate::Runtime {
                                         code: crate::ErrorCode::ExecutionError,
                                         message: "code mode tool result processing failed".into(),
                                     });
-                            let mut tx = self
-                                .inner
-                                .pool
-                                .begin_with(crate::runtime::BEGIN_WRITE)
-                                .await?;
+                            let mut tx = self.begin_write().await?;
                             let changed = sqlx::query("UPDATE calls SET status='failed',output=NULL WHERE id=? AND status='started' AND current_attempt_id=?")
                                 .bind(&call_id).bind(&tool_attempt).execute(&mut *tx).await?;
                             if changed.rows_affected() != 1 {
@@ -4742,11 +4668,7 @@ impl crate::Runtime {
                             message,
                             retryable,
                         }) => {
-                            let mut tx = self
-                                .inner
-                                .pool
-                                .begin_with(crate::runtime::BEGIN_WRITE)
-                                .await?;
+                            let mut tx = self.begin_write().await?;
                             let snapshot: String = sqlx::query_scalar(
                                 "SELECT snapshot FROM agent_snapshots WHERE node_instance_id=? AND run_id=?",
                             )
@@ -4754,7 +4676,7 @@ impl crate::Runtime {
                             .bind(run_id)
                             .fetch_one(&mut *tx)
                             .await?;
-                            state = decode_agent_state(&snapshot)?;
+                            state = committed.take(&mut tx, node_id, &snapshot).await?;
                             let original_wire_id = exec.tool_call().id.to_string();
                             let AgentRunStep::CallTools { calls } =
                                 state.next_step().map_err(|_| {
@@ -4805,7 +4727,7 @@ impl crate::Runtime {
                             sqlx::query(
                                 "UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=?",
                             )
-                            .bind(encode_agent_state(&state)?)
+                            .bind(committed.store(&mut tx, node_id, &state).await?)
                             .bind(node_id)
                             .execute(&mut *tx)
                             .await?;
@@ -4825,11 +4747,7 @@ impl crate::Runtime {
                             continue;
                         }
                         Err(error) => {
-                            let mut tx = self
-                                .inner
-                                .pool
-                                .begin_with(crate::runtime::BEGIN_WRITE)
-                                .await?;
+                            let mut tx = self.begin_write().await?;
                             let changed = sqlx::query("UPDATE calls SET status='unknown' WHERE id=? AND status='started' AND current_attempt_id=?")
                                 .bind(&call_id).bind(&tool_attempt).execute(&mut *tx).await?;
                             if changed.rows_affected() != 1 {
@@ -4844,23 +4762,15 @@ impl crate::Runtime {
                             return Ok(());
                         }
                     };
-                    let mut tx = self
-                        .inner
-                        .pool
-                        .begin_with(crate::runtime::BEGIN_WRITE)
-                        .await?;
+                    let mut tx = self.begin_write().await?;
                     let post_result: Result<String> = async {
                         if has_tool_result {
-                            let req_row = sqlx::query("SELECT request FROM runs WHERE id=?")
-                                .bind(run_id)
-                                .fetch_one(&mut *tx)
-                                .await?;
-                            let req: crate::StartRun = decode(req_row.get(0))?;
+                            let req = &verified_scope.request;
                             let ctx = crate::processors::ProcessorContext {
                                 run_id: run_id.to_owned(),
                                 node_instance_id: node_id.to_owned(),
                                 stage: crate::processors::ProcessorStage::ToolResult,
-                                request_context: req.request_context,
+                                request_context: req.request_context.clone(),
                             };
                             output = self.inner.registry.processors.process_bounded(
                                 &ctx,
@@ -4895,7 +4805,7 @@ impl crate::Runtime {
                     };
                     let snapshot: String = sqlx::query_scalar("SELECT snapshot FROM agent_snapshots WHERE node_instance_id=? AND run_id=?")
                         .bind(node_id).bind(run_id).fetch_one(&mut *tx).await?;
-                    state = decode_agent_state(&snapshot)?;
+                    state = committed.take(&mut tx, node_id, &snapshot).await?;
                     let original_wire_id = exec.tool_call().id.to_string();
                     let AgentRunStep::CallTools { calls } = state.next_step().map_err(|_| {
                         Error::Conflict(
@@ -4920,6 +4830,8 @@ impl crate::Runtime {
                         .ok_or_else(|| {
                             Error::Conflict("agent has no matching call on tool completion".into())
                         })?;
+                    let model_text =
+                        repeats::with_note(state.messages(), exec.tool_call(), model_text);
                     state
                         .answer(exec.answer(ToolResult::success(ToolOutput::text(model_text))))
                         .map_err(|e| Error::Internal(e.to_string()))?;
@@ -4928,8 +4840,9 @@ impl crate::Runtime {
                     if changed.rows_affected() != 1 {
                         return Err(Error::Conflict("tool attempt has changed".into()));
                     }
+                    let stored = committed.store(&mut tx, node_id, &state).await?;
                     sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=?")
-                        .bind(encode_agent_state(&state)?)
+                        .bind(&stored)
                         .bind(node_id)
                         .execute(&mut *tx)
                         .await?;
@@ -4946,13 +4859,14 @@ impl crate::Runtime {
                         crate::code_mode::test_barrier("outer_before_commit").await?;
                     }
                     tx.commit().await?;
+                    committed.keep(stored, state);
                     #[cfg(all(feature = "code-mode", feature = "test-hooks"))]
                     if tool.execution == crate::registry::ToolExecution::CodeMode {
                         crate::code_mode::test_barrier("outer_committed").await?;
                     }
                     #[cfg(feature = "test-hooks")]
                     crate::runtime::test_commit_barrier().await?;
-                    self.wake();
+                    self.wake_run(&run);
                 }
                 AgentRunStep::Done(result) => {
                     let event = sqlx::query("SELECT data FROM events WHERE run_id=? AND json_extract(data,'$.type')=? AND (json_extract(data,'$.payload.node_instance_id')=? OR (?=1 AND json_extract(data,'$.payload.node_instance_id') IS NULL)) ORDER BY seq DESC LIMIT 1").bind(run_id).bind(crate::EventKind::StepFinish.as_str()).bind(node_id).bind(i64::from(run.target.kind == crate::TargetKind::Agent)).fetch_one(&self.inner.pool).await?;
@@ -4991,16 +4905,12 @@ impl crate::Runtime {
                         if raw_output.len() > 1024 * 1024 {
                             return Err(Error::Invalid("raw output exceeds size limit".into()));
                         }
-                        let row = sqlx::query("SELECT request FROM runs WHERE id=?")
-                            .bind(run_id)
-                            .fetch_one(&self.inner.pool)
-                            .await?;
-                        let request: crate::StartRun = decode(row.get(0))?;
+                        let request = &verified_scope.request;
                         let context = crate::processors::ProcessorContext {
                             run_id: run_id.into(),
                             node_instance_id: node_id.into(),
                             stage: crate::processors::ProcessorStage::Output,
-                            request_context: request.request_context,
+                            request_context: request.request_context.clone(),
                         };
                         let mut value = self.inner.registry.processors.process_bounded(
                             &context,
@@ -5043,28 +4953,10 @@ impl crate::Runtime {
                         content: output.clone(),
                         created_at: now(),
                     };
-                    let mut tx = self
-                        .inner
-                        .pool
-                        .begin_with(crate::runtime::BEGIN_WRITE)
-                        .await?;
+                    let mut tx = self.begin_write().await?;
                     if root {
                         // Stored before the reply so later runs see what this one looked at.
-                        if let Some(activity) = activity::tool_activity_message(
-                            &mut tx,
-                            run_id,
-                            &message.thread_id,
-                            message.created_at.clone(),
-                        )
-                        .await?
-                        {
-                            sqlx::query("INSERT INTO messages VALUES (?,?,?)")
-                                .bind(&activity.id)
-                                .bind(&activity.thread_id)
-                                .bind(encode(&activity)?)
-                                .execute(&mut *tx)
-                                .await?;
-                        }
+                        activity::store_in_tx(&mut tx, &run, message.created_at.clone()).await?;
                         sqlx::query("INSERT INTO messages VALUES (?,?,?)")
                             .bind(&message.id)
                             .bind(&message.thread_id)
@@ -5075,7 +4967,7 @@ impl crate::Runtime {
                     sqlx::query("UPDATE node_instances SET status=?,output=?,revision=revision+1,updated_at=? WHERE id=?")
                         .bind(encode(&crate::NodeStatus::Success)?).bind(encode(&output)?).bind(now()).bind(node_id).execute(&mut *tx).await?;
                     sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=?")
-                        .bind(encode_agent_state(&state)?)
+                        .bind(committed.store(&mut tx, node_id, &state).await?)
                         .bind(node_id)
                         .execute(&mut *tx)
                         .await?;
@@ -5150,7 +5042,7 @@ impl crate::Runtime {
                 "incompatible agent checkpoint version".into(),
             ));
         }
-        let mut state = decode_agent_state(row.get(0))?;
+        let mut state = read_agent_state(tx, node_id, row.get(0)).await?;
         let wire_id: String = row.get(2);
         let AgentRunStep::CallTools { calls } = state
             .next_step()
@@ -5186,12 +5078,26 @@ impl crate::Runtime {
                 Error::Conflict("failed to record refusal feedback on agent checkpoint".into())
             })?;
         sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE run_id=? AND node_instance_id=?")
-            .bind(encode_agent_state(&state)?)
+            .bind(store_agent_state(tx, node_id, &state).await?)
             .bind(run_id)
             .bind(node_id)
             .execute(&mut **tx)
             .await?;
         Ok(())
+    }
+
+    /// Whether an unknown outcome in the run or a delegated run of this node decides the status, not
+    /// only the call that is about to start.
+    async fn other_work_matters(
+        db: &mut sqlx::SqliteConnection,
+        run_id: &crate::RunId,
+        node_id: &str,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM calls WHERE run_id=? AND status='unknown') OR EXISTS(SELECT 1 FROM child_invocations WHERE parent_node_id=? AND applied=0)")
+            .bind(run_id)
+            .bind(node_id)
+            .fetch_one(db)
+            .await?)
     }
 
     pub(crate) async fn reconcile_agent_scope(
@@ -5301,11 +5207,7 @@ impl crate::Runtime {
         }
         let output = match resolution {
             crate::Resolution::Failed { error } => {
-                let mut tx = self
-                    .inner
-                    .pool
-                    .begin_with(crate::runtime::BEGIN_WRITE)
-                    .await?;
+                let mut tx = self.begin_write().await?;
                 sqlx::query("UPDATE calls SET status='failed' WHERE id=? AND status='unknown'")
                     .bind(call_id)
                     .execute(&mut *tx)
@@ -5348,7 +5250,12 @@ impl crate::Runtime {
         if !reads_checkpoints_of(snapshot.get(0)) {
             return Err(Error::Conflict("incompatible Rig snapshot version".into()));
         }
-        let mut state = decode_agent_state(snapshot.get(1))?;
+        let mut state = read_agent_state(
+            &mut *self.inner.pool.acquire().await?,
+            &node_id,
+            snapshot.get(1),
+        )
+        .await?;
         let turn: i64 = snapshot.get(2);
         let map = sqlx::query(
             "SELECT rig_call_id FROM agent_call_map WHERE node_instance_id=? AND turn=? AND call_id=?",
@@ -5375,20 +5282,18 @@ impl crate::Runtime {
             })
             .ok_or_else(|| Error::Conflict("snapshot has no matching tool call".into()))?;
         state
-            .answer(exec.answer(ToolResult::success(ToolOutput::text(encode(&output)?))))
+            .answer(exec.answer(ToolResult::success(ToolOutput::text(
+                crate::registry::model_text(&output)?,
+            ))))
             .map_err(|e| Error::Internal(e.to_string()))?;
-        let mut tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query("UPDATE calls SET status='completed',output=? WHERE id=? AND status='unknown'")
             .bind(encode(&output)?)
             .bind(call_id)
             .execute(&mut *tx)
             .await?;
         sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE node_instance_id=?")
-            .bind(encode_agent_state(&state)?)
+            .bind(store_agent_state(&mut tx, &node_id, &state).await?)
             .bind(&node_id)
             .execute(&mut *tx)
             .await?;
@@ -5411,6 +5316,7 @@ impl crate::Runtime {
 
 #[cfg(test)]
 mod tests {
+    use super::checkpoint::{decode_text, encode_agent_state, transcript, upgrade_run_state};
     use super::*;
     use rig_agent::run::AgentRunStep;
 
@@ -5446,22 +5352,12 @@ mod tests {
             json!({"unknown":"private"}),
         ] {
             let legacy = json!({"format_version":1,"state":state,"step":step});
-            assert!(
-                decode_agent_state(&legacy.to_string())
-                    .unwrap()
-                    .step
-                    .is_none()
-            );
+            assert!(decode_text(&legacy.to_string()).unwrap().step.is_none());
         }
         let current = json!({"format_version":2,"state":state});
-        assert!(
-            decode_agent_state(&current.to_string())
-                .unwrap()
-                .step
-                .is_none()
-        );
+        assert!(decode_text(&current.to_string()).unwrap().step.is_none());
         for version in [
-            json!(4),
+            json!(5),
             json!(-1),
             json!(2.5),
             json!("2"),
@@ -5470,18 +5366,18 @@ mod tests {
         ] {
             let invalid = json!({"format_version":version,"state":42,"step":42});
             assert!(
-                matches!(decode_agent_state(&invalid.to_string()), Err(Error::Conflict(message)) if message == "incompatible agent snapshot format")
+                matches!(decode_text(&invalid.to_string()), Err(Error::Conflict(message)) if message == "incompatible agent snapshot format")
             );
         }
         for value in ["null", "42", "[]", "[2,{}]"] {
             assert!(
-                matches!(decode_agent_state(value), Err(Error::Conflict(message)) if message == "incompatible agent snapshot format")
+                matches!(decode_text(value), Err(Error::Conflict(message)) if message == "incompatible agent snapshot format")
             );
         }
         assert!(
-            matches!(decode_agent_state(r#"{"format_version":2}"#), Err(Error::Conflict(message)) if message == "agent snapshot is missing state")
+            matches!(decode_text(r#"{"format_version":2}"#), Err(Error::Conflict(message)) if message == "agent snapshot is missing state")
         );
-        assert!(decode_agent_state(r#"{"format_version":2,"state":null}"#).is_err());
+        assert!(decode_text(r#"{"format_version":2,"state":null}"#).is_err());
         let call = AssistantContent::ToolCall(ToolCall::from_wire(
             "opaque-call",
             ToolFunction::new(
@@ -5510,12 +5406,8 @@ mod tests {
         };
         let old = legacy_encode_checkpoint(&checkpoint);
         let new = encode_agent_state(&checkpoint).unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&new).unwrap(),
-            serde_json::from_str::<serde_json::Value>(&old).unwrap()
-        );
         for encoded in [&old, &new] {
-            let restored = decode_agent_state(encoded).unwrap();
+            let restored = decode_text(encoded).unwrap();
             assert_eq!(
                 serde_json::to_value(restored).unwrap(),
                 serde_json::to_value(&checkpoint).unwrap()
@@ -5523,7 +5415,7 @@ mod tests {
         }
         // Losing this field would skip the review.
         checkpoint.unreviewed_input = Some(json!("hello"));
-        let restored = decode_agent_state(&encode_agent_state(&checkpoint).unwrap()).unwrap();
+        let restored = decode_text(&encode_agent_state(&checkpoint).unwrap()).unwrap();
         assert_eq!(restored.unreviewed_input, checkpoint.unreviewed_input);
     }
 
@@ -5539,14 +5431,14 @@ mod tests {
         for (payload_bytes, iterations) in [(64 * 1024, 100), (1024 * 1024, 20)] {
             let checkpoint = AgentCheckpoint::from(AgentRun::new("x".repeat(payload_bytes)));
             let encoded = encode_agent_state(&checkpoint).unwrap();
-            let restored = decode_agent_state(&encoded).unwrap();
+            let restored = decode_text(&encoded).unwrap();
             assert_eq!(
                 serde_json::to_value(restored).unwrap(),
                 serde_json::to_value(&checkpoint).unwrap()
             );
             for _ in 0..3 {
                 black_box(legacy_decode_checkpoint(black_box(&encoded)));
-                black_box(decode_agent_state(black_box(&encoded)).unwrap());
+                black_box(decode_text(black_box(&encoded)).unwrap());
                 black_box(legacy_encode_checkpoint(black_box(&checkpoint)));
                 black_box(encode_agent_state(black_box(&checkpoint)).unwrap());
             }
@@ -5572,7 +5464,7 @@ mod tests {
                                     black_box(legacy_decode_checkpoint(black_box(&encoded)));
                                 }
                                 (_, false) => {
-                                    black_box(decode_agent_state(black_box(&encoded)).unwrap());
+                                    black_box(decode_text(black_box(&encoded)).unwrap());
                                 }
                             }
                         }
@@ -5703,7 +5595,7 @@ mod tests {
     fn checkpoint_reads_v1_and_retains_v2_private_stage_state() {
         use serde_json::json;
         let legacy = json!({"format_version":1,"state":AgentRun::new("hello")});
-        let mut checkpoint = decode_agent_state(&legacy.to_string()).unwrap();
+        let mut checkpoint = decode_text(&legacy.to_string()).unwrap();
         assert!(checkpoint.step.is_none());
         let input = EffectiveAgentRequest {
             instructions: "private-instructions".into(),
@@ -5721,15 +5613,145 @@ mod tests {
         let saved = encode_agent_state(&checkpoint).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&saved).unwrap()["format_version"],
-            2
+            4
         );
-        let reopened = decode_agent_state(&saved).unwrap();
+        let reopened = decode_text(&saved).unwrap();
         let step = reopened.step.unwrap();
         assert_eq!(step.turn, 1);
         assert_eq!(step.rig_message_count, 1);
         assert_eq!(step.input.instructions, "private-instructions");
         assert_eq!(step.input.messages, input.messages);
         assert_eq!(step.effective.unwrap().instructions, "request-only");
+    }
+
+    #[tokio::test]
+    async fn the_driver_adds_messages_without_reading_the_stored_ones() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE agent_snapshots(node_instance_id TEXT PRIMARY KEY)",
+            "INSERT INTO agent_snapshots VALUES ('node')",
+            super::checkpoint::AGENT_MESSAGES_V25_DDL,
+        ] {
+            sqlx::query(sql).execute(&db).await.unwrap();
+        }
+        let mut db = db.acquire().await.unwrap();
+        let rows = async |db: &mut sqlx::SqliteConnection| -> Vec<(i64, String)> {
+            sqlx::query_as("SELECT position,data FROM agent_messages ORDER BY position")
+                .fetch_all(db)
+                .await
+                .unwrap()
+        };
+        let run = |own: &[Arc<Message>]| {
+            let (prompt, history) = own.split_last().unwrap();
+            AgentCheckpoint::from(AgentRun::new(prompt.clone()).with_history(history.to_vec()))
+        };
+        let said = ["one", "two", "three"].map(|text| Arc::new(Message::user(text)));
+        let mut driver = CommittedState::default();
+        driver
+            .store(&mut db, "node", &run(&said[..2]))
+            .await
+            .unwrap();
+        let first = rows(&mut db).await;
+        assert_eq!(first.len(), 2);
+
+        let longer = run(&said);
+        let text = driver.store(&mut db, "node", &longer).await.unwrap();
+        let second = rows(&mut db).await;
+        assert_eq!(second[..2], first);
+        assert_eq!(second.len(), 3);
+        driver.keep(text.clone(), longer);
+        let kept = driver.take(&mut db, "node", &text).await.unwrap();
+
+        // Rewriting the last message is noticed, and so is a state that others have stored.
+        let mut rewritten = said.clone();
+        rewritten[2] = Arc::new(Message::user("changed"));
+        let changed = run(&rewritten);
+        let text = driver.store(&mut db, "node", &changed).await.unwrap();
+        assert!(rows(&mut db).await[2].1.contains("changed"));
+        store_agent_state(&mut db, "node", &kept).await.unwrap();
+        driver.keep(text, changed);
+        let other = store_agent_state(&mut db, "node", &kept).await.unwrap();
+        let read = driver
+            .take(&mut db, "node", &format!("{other} "))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::to_value(&kept).unwrap()
+        );
+        driver.store(&mut db, "node", &read).await.unwrap();
+        assert!(rows(&mut db).await[2].1.contains("three"));
+    }
+
+    #[test]
+    fn a_checkpoint_stores_each_message_once() {
+        let history = vec![
+            Arc::new(Message::user("earlier-question")),
+            Arc::new(Message::assistant("earlier-answer")),
+        ];
+        let state = AgentRun::new("current-question").with_history(history);
+        let said = transcript(&state).cloned().collect::<Vec<_>>();
+        let input = EffectiveAgentRequest {
+            instructions: "private-instructions".into(),
+            messages: said.clone(),
+        };
+        // Trimmed: the first message left out, the second rewritten.
+        let effective = EffectiveAgentRequest {
+            instructions: input.instructions.clone(),
+            messages: vec![Arc::new(Message::assistant("shortened")), said[2].clone()],
+        };
+        let mut checkpoint = AgentCheckpoint::from(state);
+        checkpoint.step = Some(AgentStepCheckpoint {
+            turn: 1,
+            rig_message_count: 3,
+            input,
+            effective: Some(effective),
+        });
+        let stored = encode_agent_state(&checkpoint).unwrap();
+        for text in [
+            "earlier-question",
+            "earlier-answer",
+            "current-question",
+            "shortened",
+            "private-instructions",
+        ] {
+            assert_eq!(stored.matches(text).count(), 1, "{text}");
+        }
+        let restored = decode_text(&stored).unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap(),
+            serde_json::to_value(&checkpoint).unwrap()
+        );
+        // Messages stay shared after a restart, so the next checkpoint is as small.
+        assert_eq!(encode_agent_state(&restored).unwrap(), stored);
+
+        let mut broken: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        broken["step"]["input"]["messages"][0] = serde_json::json!([99, 1]);
+        assert!(matches!(
+            decode_text(&broken.to_string()),
+            Err(Error::Conflict(message)) if message.contains("missing message")
+        ));
+    }
+
+    #[test]
+    fn blank_lines_before_a_call_are_not_kept() {
+        use rig_core::message::{AssistantContent, ToolCall, ToolFunction, ToolName};
+        let text = AssistantContent::text;
+        let call = AssistantContent::ToolCall(ToolCall::from_wire(
+            "call".to_owned(),
+            ToolFunction::new(ToolName::new("read").unwrap(), serde_json::json!({})),
+        ));
+        let mut choice = vec![text("\n\n"), text("  Let me look.\n\n\n"), call.clone()];
+        drop_blank_ends(&mut choice);
+        assert_eq!(choice, [text("  Let me look."), call]);
+        // An answer is what the person gets, so it stays as it is.
+        let mut choice = vec![text("Done.\n")];
+        drop_blank_ends(&mut choice);
+        assert_eq!(choice, [text("Done.\n")]);
     }
 
     #[test]
@@ -5858,6 +5880,7 @@ mod tests {
                 instructions: "help".into(),
                 tools: vec![],
                 delegates: vec![],
+                delegate_descriptions: Default::default(),
                 max_steps: 3,
                 model_settings: crate::ModelSettings::default(),
                 structured_output: None,
@@ -6390,7 +6413,7 @@ mod tests {
             let mut state = AgentCheckpoint::from(AgentRun::new("hello"));
             state.next_step().unwrap();
             state.model_response(turn).unwrap();
-            let reopened = decode_agent_state(&encode_agent_state(&state).unwrap()).unwrap();
+            let reopened = decode_text(&encode_agent_state(&state).unwrap()).unwrap();
             assert_eq!(
                 public_finish_reason(
                     reopened
@@ -8132,13 +8155,15 @@ mod tests {
                 .len(),
             1
         );
-        let snapshot: String =
-            sqlx::query_scalar("SELECT snapshot FROM agent_snapshots WHERE run_id=?")
-                .bind(&run.id)
-                .fetch_one(&runtime.inner.pool)
-                .await
-                .unwrap();
-        assert!(snapshot.contains("effective:private-context:original"));
+        let messages: Vec<String> = sqlx::query_scalar("SELECT data FROM agent_messages")
+            .fetch_all(&runtime.inner.pool)
+            .await
+            .unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("effective:private-context:original"))
+        );
         let events = runtime.events(&run.id, 0, 100).await.unwrap();
         assert!(
             !serde_json::to_string(&events)

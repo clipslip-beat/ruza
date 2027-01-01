@@ -344,20 +344,23 @@ async fn known_tool_failure_records_tool_error_and_lets_agent_self_correct_to_su
     )
     .await
     .unwrap();
-    let raw_snapshot: String =
-        sqlx::query_scalar("SELECT snapshot FROM agent_snapshots WHERE run_id=?")
-            .bind(&run.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let conversation: Vec<String> = sqlx::query_scalar(
+        "SELECT m.data FROM agent_messages m JOIN agent_snapshots s USING(node_instance_id) WHERE s.run_id=? ORDER BY m.position",
+    )
+    .bind(&run.id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
     pool.close().await;
     let expected_err = concat!(
         "Tool error (invalid_tool_input): ",
         "file /missing.toml not found; retry with /default.toml",
     );
     assert!(
-        raw_snapshot.contains(expected_err),
-        "expected formatted tool error text in agent conversation history, got: {raw_snapshot}"
+        conversation
+            .iter()
+            .any(|message| message.contains(expected_err)),
+        "expected formatted tool error text in agent conversation history, got: {conversation:?}"
     );
 
     runtime.shutdown(Duration::from_secs(3)).await.unwrap();

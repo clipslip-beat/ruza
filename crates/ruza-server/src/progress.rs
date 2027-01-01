@@ -126,8 +126,8 @@ async fn stream(
                     drain_and_close(&mut socket, &state, &id, &mut progress).await;
                     return;
                 }
-                match state.runtime.get_run(&id).await {
-                    Ok(run) if is_terminal(&run.status) => {
+                match state.runtime.run_status(&id).await {
+                    Ok(status) if is_terminal(&status) => {
                         drain_and_close(&mut socket, &state, &id, &mut progress).await;
                         return;
                     }
@@ -139,8 +139,8 @@ async fn stream(
                 }
             },
             _ = tokio::time::sleep(IDLE_PING_INTERVAL) => {
-                match state.runtime.get_run(&id).await {
-                    Ok(run) if is_terminal(&run.status) => {
+                match state.runtime.run_status(&id).await {
+                    Ok(status) if is_terminal(&status) => {
                         drain_and_close(&mut socket, &state, &id, &mut progress).await;
                         return;
                     }

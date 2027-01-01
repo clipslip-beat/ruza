@@ -92,6 +92,11 @@ async fn upgraded(directory: &Path, turn: ScriptedTurn, saved: &str) -> (Runtime
             .await
             .unwrap();
     assert_eq!(changed.rows_affected(), 1);
+    // That release kept the messages in the checkpoint.
+    sqlx::query("DELETE FROM agent_messages")
+        .execute(&pool)
+        .await
+        .unwrap();
     pool.close().await;
     (open(&database, turn, &calls).await, run, calls)
 }

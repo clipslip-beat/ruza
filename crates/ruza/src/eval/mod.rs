@@ -518,11 +518,7 @@ impl Runtime {
             error: None,
             cases,
         };
-        let mut tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query("INSERT INTO eval_experiments VALUES (?,?,?,?)")
             .bind(&experiment_id)
             .bind(&spec.request_id)
@@ -704,11 +700,7 @@ impl Runtime {
                 case.status = CaseStatus::Running;
             }
         }
-        let mut tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let mut tx = self.begin_write().await?;
         for case in &experiment.cases {
             sqlx::query("UPDATE eval_cases SET data=? WHERE experiment_id=? AND case_id=?")
                 .bind(encode(case)?)

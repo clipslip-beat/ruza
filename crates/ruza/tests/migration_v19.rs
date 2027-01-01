@@ -46,7 +46,7 @@ async fn v18_upgrade_preserves_history_and_private_backup_across_reopens() {
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            24
+            25
         );
         assert_eq!(
             sqlx::query_scalar::<_, String>("SELECT id FROM threads")

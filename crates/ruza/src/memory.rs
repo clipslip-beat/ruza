@@ -1,4 +1,4 @@
-use crate::{Error, Message, Result, RunStatus, Runtime};
+use crate::{Error, Message, Result, Runtime};
 use futures::TryStreamExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -537,47 +537,30 @@ impl Runtime {
         if scope.resource_id.is_empty() {
             return Err(Error::Invalid("resource ID cannot be empty".into()));
         }
-        let rows = sqlx::query("SELECT data FROM threads ORDER BY rowid")
-            .fetch_all(tx.db())
-            .await?;
-        let threads: Vec<crate::Thread> = rows
-            .iter()
-            .map(|row| crate::runtime::decode(row.get(0)))
-            .collect::<Result<_>>()?;
         let selected = if let Some(id) = &scope.thread_id {
-            let thread = threads
-                .iter()
-                .find(|thread| thread.id == *id)
+            let raw: Option<String> = sqlx::query_scalar("SELECT data FROM threads WHERE id=?")
+                .bind(id)
+                .fetch_optional(tx.db())
+                .await?;
+            let thread: Option<crate::Thread> =
+                raw.as_deref().map(crate::runtime::decode).transpose()?;
+            let thread = thread
+                .filter(|thread| thread.resource_id == scope.resource_id)
                 .ok_or_else(|| Error::NotFound("thread does not exist".into()))?;
-            if thread.resource_id != scope.resource_id {
-                return Err(Error::NotFound("thread does not exist".into()));
-            }
             Some(thread)
         } else {
             None
         };
-        for thread in threads.iter().filter(|t| {
-            t.resource_id == scope.resource_id
-                && scope.thread_id.as_ref().is_none_or(|id| id == &t.id)
-        }) {
-            let rows = sqlx::query("SELECT data FROM runs WHERE thread_id=?")
-                .bind(&thread.id)
-                .fetch_all(tx.db())
-                .await?;
-            for row in rows {
-                let run: crate::Run = crate::runtime::decode(row.get(0))?;
-                if matches!(
-                    run.status,
-                    RunStatus::Waiting
-                        | RunStatus::Running
-                        | RunStatus::Suspended
-                        | RunStatus::OutcomeUnknown
-                ) {
-                    return Err(Error::Conflict(
-                        "cannot modify working memory while a run is active".into(),
-                    ));
-                }
-            }
+        let threads = if selected.is_some() {
+            "r.thread_id=?"
+        } else {
+            "r.thread_id IN (SELECT id FROM threads WHERE json_extract(data,'$.resource_id')=?)"
+        };
+        let owner = scope.thread_id.as_deref().unwrap_or(&scope.resource_id);
+        if crate::runtime::has_open_run(tx.db(), threads, owner).await? {
+            return Err(Error::Conflict(
+                "cannot modify working memory while a run is active".into(),
+            ));
         }
         let target = if scope.thread_id.is_some() {
             WorkingMemoryTarget::Thread
@@ -587,7 +570,14 @@ impl Runtime {
         if let Some(policy) = self.inner.registry.bound_working_memory_policy(target)? {
             policy.validate_content(content)?;
         }
-        let result = update_in_tx(tx.db(), selected, scope, expected_revision, content).await?;
+        let result = update_in_tx(
+            tx.db(),
+            selected.as_ref(),
+            scope,
+            expected_revision,
+            content,
+        )
+        .await?;
         tx.commit().await?;
         Ok(result)
     }

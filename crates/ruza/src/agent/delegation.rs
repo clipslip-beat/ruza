@@ -1,10 +1,15 @@
 //! Durable call identification, Rig answer consumption, and parent state projection for in-model delegation.
 //! All writes reuse the coordinator's active transaction; this module never invokes models or dispatches network requests.
-use super::{decode_agent_state, encode_agent_state};
+use super::checkpoint::{read_agent_state, reads_checkpoints_of, store_agent_state};
 use crate::{Error, Result};
 
 pub(super) fn delegate_input_schema() -> serde_json::Value {
     serde_json::json!({"type":"object","properties":{"input":{"type":"string","minLength":1}},"required":["input"],"additionalProperties":false})
+}
+
+/// [`delegate_input_schema`] as the model gets it: every request carries it, so it is short.
+pub(super) fn delegate_parameters() -> serde_json::Value {
+    serde_json::json!({"type":"object","properties":{"input":{"type":"string"}},"required":["input"]})
 }
 
 /// Longest task one delegation carries.
@@ -61,7 +66,7 @@ impl crate::Runtime {
             || row.get::<String, _>(4) != child.request.binding.address.agent().version
             || decode::<serde_json::Value>(row.get(2))?
                 != serde_json::json!({"input":child.request.input})
-            || !super::reads_checkpoints_of(row.get(7))
+            || !reads_checkpoints_of(row.get(7))
         {
             return Err(Error::Conflict("delegation payload mismatch".into()));
         }
@@ -165,7 +170,7 @@ impl crate::Runtime {
             Self::persist_agent_child_projection(tx, child).await?;
             return Ok(());
         };
-        let mut state = decode_agent_state(row.get(5))?;
+        let mut state = read_agent_state(tx, &child.parent_node_id, row.get(5)).await?;
         let wire_id: String = row.get(6);
         let AgentRunStep::CallTools { calls } = state
             .next_step()
@@ -193,7 +198,7 @@ impl crate::Runtime {
             ));
         }
         let result = if success {
-            ToolResult::success(ToolOutput::text(encode(&output)?))
+            ToolResult::success(ToolOutput::text(crate::registry::model_text(&output)?))
         } else {
             ToolResult::failed(ToolExecutionError::refused(
                 "child task did not complete successfully",
@@ -203,7 +208,7 @@ impl crate::Runtime {
             .answer(exec.answer(result))
             .map_err(|_| Error::Conflict("failed to write agent delegation answer".into()))?;
         sqlx::query("UPDATE agent_snapshots SET snapshot=? WHERE run_id=? AND node_instance_id=?")
-            .bind(encode_agent_state(&state)?)
+            .bind(store_agent_state(tx, &child.parent_node_id, &state).await?)
             .bind(&child.parent_run_id)
             .bind(&child.parent_node_id)
             .execute(&mut **tx)

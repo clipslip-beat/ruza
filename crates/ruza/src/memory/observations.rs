@@ -14,7 +14,7 @@ fn default_observation_limit() -> usize {
     100
 }
 
-fn observation_id() -> String {
+pub(crate) fn observation_id() -> String {
     format!("obs_{}", uuid::Uuid::now_v7().simple())
 }
 

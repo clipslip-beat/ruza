@@ -14,7 +14,7 @@ use rig_core::completion::message::{
     AssistantContent, Message, Text, ToolResultContent, UserContent,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 /// Texts longer than this are counted in pieces so a single huge word cannot make byte-pair
 /// merging quadratic. Piece boundaries shift the count by at most a token per piece.
@@ -27,6 +27,8 @@ pub(crate) const IMAGE_TOKENS: u64 = 1_600;
 const PROTECTED_TAIL_MESSAGES: usize = 4;
 /// Tool output at or below this size is cheaper to keep than to replace with a notice.
 const MIN_ELIDE_TOKENS: u64 = 64;
+/// Typical size of a token in prose and code, for the estimate reported when nothing was counted.
+const BYTES_PER_TOKEN: u64 = 4;
 
 /// Token budget for the requests an agent sends to its model.
 ///
@@ -87,9 +89,28 @@ impl ContextBudget {
         Ok(())
     }
 
+    /// Where a run's early steps start to be summarized: half-way between the thresholds, which
+    /// leaves the model time to finish before trimming starts.
+    pub(crate) fn summarize_at(&self) -> u64 {
+        (self.threshold(self.target_percent) + self.threshold(self.compact_at_percent)) / 2
+    }
+
     pub(crate) fn threshold(&self, percent: u8) -> u64 {
         self.max_input_tokens.saturating_mul(u64::from(percent)) / 100
     }
+}
+
+/// Loads the encoding on another thread, so that the first count does not have to wait for it.
+fn load_encoding_early() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        // Without the thread, the first count loads it.
+        let _ = std::thread::Builder::new()
+            .name("ruza-tokens".into())
+            .spawn(|| {
+                tiktoken_rs::o200k_base_singleton();
+            });
+    });
 }
 
 /// Counts tokens in `text` with the `o200k_base` encoding.
@@ -142,57 +163,71 @@ pub(crate) fn token_end_offsets(text: &str) -> Vec<usize> {
     ends
 }
 
-fn json_tokens(value: &serde_json::Value) -> u64 {
+fn json_size(value: &serde_json::Value, text_size: fn(&str) -> u64) -> u64 {
     match value {
-        serde_json::Value::String(text) => count_tokens(text),
-        other => count_tokens(&other.to_string()),
+        serde_json::Value::String(text) => text_size(text),
+        other => text_size(&other.to_string()),
     }
 }
 
-fn tool_result_tokens(content: &[ToolResultContent]) -> u64 {
+fn part_size(part: &impl Serialize, text_size: fn(&str) -> u64) -> u64 {
+    serde_json::to_value(part)
+        .map(|value| json_size(&value, text_size))
+        .unwrap_or_default()
+}
+
+fn tool_result_size(content: &[ToolResultContent], text_size: fn(&str) -> u64) -> u64 {
     content
         .iter()
         .map(|part| match part {
-            ToolResultContent::Text(text) => count_tokens(&text.text),
+            ToolResultContent::Text(text) => text_size(&text.text),
             ToolResultContent::Image(_) => IMAGE_TOKENS,
-            other => serde_json::to_value(other)
-                .map(|value| json_tokens(&value))
-                .unwrap_or_default(),
+            other => part_size(other, text_size),
         })
         .sum()
 }
 
+fn tool_result_tokens(content: &[ToolResultContent]) -> u64 {
+    tool_result_size(content, count_tokens)
+}
+
 /// Estimates the tokens one message adds to a request.
 pub fn message_tokens(message: &Message) -> u64 {
+    message_size(message, count_tokens)
+}
+
+fn message_size(message: &Message, text_size: fn(&str) -> u64) -> u64 {
     let content: u64 = match message {
-        Message::System { content } => count_tokens(content),
+        Message::System { content } => text_size(content),
         Message::User { content } => content
             .iter()
             .map(|part| match part {
-                UserContent::Text(text) => count_tokens(&text.text),
-                UserContent::ToolResult(result) => tool_result_tokens(&result.content),
+                UserContent::Text(text) => text_size(&text.text),
+                UserContent::ToolResult(result) => tool_result_size(&result.content, text_size),
                 UserContent::Image(_) => IMAGE_TOKENS,
-                other => serde_json::to_value(other)
-                    .map(|value| json_tokens(&value))
-                    .unwrap_or_default(),
+                other => part_size(other, text_size),
             })
             .sum(),
         Message::Assistant(message) => message
             .content
             .iter()
             .map(|part| match part {
-                AssistantContent::Text(text) => count_tokens(&text.text),
+                AssistantContent::Text(text) => text_size(&text.text),
                 AssistantContent::ToolCall(call) => {
-                    count_tokens(call.function.name.as_str())
-                        + json_tokens(&call.function.arguments_value())
+                    text_size(call.function.name.as_str())
+                        + json_size(&call.function.arguments_value(), text_size)
                 }
-                other => serde_json::to_value(other)
-                    .map(|value| json_tokens(&value))
-                    .unwrap_or_default(),
+                other => part_size(other, text_size),
             })
             .sum(),
     };
     content + MESSAGE_OVERHEAD_TOKENS
+}
+
+/// A token holds at least one byte, so the length of a text is never below its token count. It costs
+/// nothing to get, while the first count has to load a vocabulary of 200,000 entries.
+fn byte_bound(text: &str) -> u64 {
+    text.len() as u64
 }
 
 /// Durable fitting progress for one agent run, stored in the agent checkpoint.
@@ -215,7 +250,22 @@ pub(crate) struct ContextState {
     /// Provider-reported input tokens divided by the estimate, in thousandths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_milli: Option<u64>,
+    /// The last request, when it was too small to need counting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncounted: Option<Uncounted>,
 }
+
+/// A request that was sent without counting its tokens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Uncounted {
+    pub messages: usize,
+    pub message_bytes: u64,
+    /// Bytes of the instructions, tool definitions and documents.
+    pub fixed_bytes: u64,
+}
+
+/// Bounds of `ContextState::scale_milli`.
+const SCALE_MILLI: std::ops::RangeInclusive<u64> = 500..=2_000;
 
 impl ContextState {
     /// Updates the provider calibration with the input tokens reported for the previous request.
@@ -226,7 +276,10 @@ impl ContextState {
         {
             // A wildly different report usually means the provider counted cached or hosted
             // prompt parts differently; keep the scale within a sane band.
-            self.scale_milli = Some((reported.saturating_mul(1000) / estimate).clamp(500, 2_000));
+            self.scale_milli = Some(
+                (reported.saturating_mul(1000) / estimate)
+                    .clamp(*SCALE_MILLI.start(), *SCALE_MILLI.end()),
+            );
         }
     }
 
@@ -234,6 +287,148 @@ impl ContextState {
     fn scale(&self, tokens: u64) -> u64 {
         tokens.saturating_mul(self.scale_milli.unwrap_or(1000)) / 1000
     }
+}
+
+/// A message with its long tool results cut, and the tokens that saves.
+type Shortened = (Arc<Message>, u64);
+
+/// Token counts of one run's messages, so that each is counted once and not again at every step.
+/// The messages are kept with their counts, which makes their addresses safe to use as keys.
+#[derive(Default)]
+pub(crate) struct MessageSizes {
+    tokens: HashMap<*const Message, (Arc<Message>, u64)>,
+    /// Messages without their tool output, and the tokens this saves.
+    elided: HashMap<*const Message, (Arc<Message>, Option<Shortened>)>,
+}
+
+// SAFETY: the pointers are only compared, never followed, and the `Arc`s they come from are `Send`.
+unsafe impl Send for MessageSizes {}
+
+impl MessageSizes {
+    fn tokens(&mut self, message: &Arc<Message>) -> u64 {
+        self.tokens
+            .entry(Arc::as_ptr(message))
+            .or_insert_with(|| (message.clone(), message_tokens(message)))
+            .1
+    }
+
+    /// Replaces large tool output in `message` with a notice; returns the tokens saved.
+    fn elide(&mut self, message: &mut Arc<Message>) -> Option<u64> {
+        let (_, elided) = self.elided.entry(Arc::as_ptr(message)).or_insert_with(|| {
+            let mut short = message.clone();
+            let saved = elide_tool_results(&mut short);
+            (message.clone(), saved.map(|saved| (short, saved)))
+        });
+        let (short, saved) = elided.as_ref()?;
+        *message = short.clone();
+        Some(*saved)
+    }
+}
+
+/// The parts of a request that stay the same from step to step.
+pub(crate) struct FixedParts {
+    pub tools: Vec<String>,
+    pub documents: Vec<String>,
+}
+
+impl FixedParts {
+    fn size(&self, instructions: &str, text_size: fn(&str) -> u64) -> u64 {
+        text_size(instructions)
+            + self
+                .tools
+                .iter()
+                .chain(&self.documents)
+                .map(|text| text_size(text))
+                .sum::<u64>()
+    }
+}
+
+/// Fits a request like [`fit`], after correcting the estimate with the input tokens that the provider
+/// `reported` for the request before. Tokens are only counted when the size of the texts does not
+/// already prove that nothing has to be trimmed or summarized.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_step(
+    instructions: &mut String,
+    messages: &mut Vec<Arc<Message>>,
+    history_len: usize,
+    fixed: &FixedParts,
+    budget: &ContextBudget,
+    state: &mut ContextState,
+    sizes: &mut MessageSizes,
+    reported: Option<u64>,
+) -> Result<FitReport> {
+    budget.validate()?;
+    let reported = reported.filter(|tokens| *tokens > 0);
+    let untrimmed = ContextState {
+        scale_milli: state.scale_milli,
+        last_estimate: state.last_estimate,
+        uncounted: state.uncounted.clone(),
+        ..ContextState::default()
+    };
+    if *state == untrimmed && state.last_estimate.is_none() && !messages.is_empty() {
+        let now = Uncounted {
+            messages: messages.len(),
+            message_bytes: messages
+                .iter()
+                .map(|message| message_size(message, byte_bound))
+                .sum(),
+            fixed_bytes: fixed.size(instructions, byte_bound),
+        };
+        let bytes = now.message_bytes + now.fixed_bytes;
+        let last = state
+            .uncounted
+            .as_ref()
+            .zip(reported)
+            .map(|(last, reported)| {
+                let added = now.message_bytes.saturating_sub(last.message_bytes)
+                    + now.fixed_bytes.saturating_sub(last.fixed_bytes);
+                (last.message_bytes + last.fixed_bytes, reported, added)
+            });
+        // The most that counting could make of this request.
+        let most = match last {
+            // The estimate of the last request was scaled to what the provider reported, unless that
+            // was outside the limits; only what came after it is unknown.
+            Some((last, reported, added)) => {
+                reported.max(last.saturating_mul(*SCALE_MILLI.start()) / 1000)
+                    + added.saturating_mul(*SCALE_MILLI.end()) / 1000
+                    + 1
+            }
+            None if state.uncounted.is_some() => bytes.saturating_mul(*SCALE_MILLI.end()) / 1000,
+            None => bytes.saturating_mul(state.scale_milli.unwrap_or(1000)) / 1000,
+        };
+        if most <= budget.summarize_at() {
+            if most > budget.summarize_at() / 2 {
+                load_encoding_early();
+            }
+            let rough = match last {
+                Some((_, reported, added)) => reported + added / BYTES_PER_TOKEN,
+                None => bytes / BYTES_PER_TOKEN,
+            };
+            state.uncounted = Some(now);
+            return Ok(FitReport {
+                estimated_input_tokens: rough,
+                max_input_tokens: budget.max_input_tokens,
+                untrimmed_tokens: rough,
+                ..FitReport::default()
+            });
+        }
+    }
+    let fixed_tokens = fixed.size(instructions, count_tokens);
+    if let Some(last) = state.uncounted.take() {
+        let messages = messages.iter().take(last.messages);
+        state.last_estimate =
+            Some(fixed_tokens + messages.map(|message| sizes.tokens(message)).sum::<u64>());
+    }
+    state.calibrate(reported);
+    fit(
+        instructions,
+        messages,
+        history_len,
+        fixed_tokens,
+        budget,
+        state,
+        sizes,
+    )
 }
 
 /// What fitting did to one request, reported in the step-start event.
@@ -261,6 +456,7 @@ pub(crate) fn fit(
     fixed_tokens: u64,
     budget: &ContextBudget,
     state: &mut ContextState,
+    counts: &mut MessageSizes,
 ) -> Result<FitReport> {
     budget.validate()?;
     let original_len = messages.len();
@@ -268,13 +464,13 @@ pub(crate) fn fit(
         return Err(Error::Conflict("model request has no messages".into()));
     }
     let history_len = history_len.min(original_len - 1);
-    let mut sizes: Vec<u64> = messages.iter().map(|m| message_tokens(m)).collect();
+    let mut sizes: Vec<u64> = messages.iter().map(|m| counts.tokens(m)).collect();
     let protected_from = protected_from(original_len, history_len);
 
     // Replay elision decided in earlier steps before measuring, so the trimmed prefix is stable.
     let mut elided = Vec::new();
     for index in 0..state.elided_before.min(protected_from) {
-        if let Some(saved) = elide_tool_results(&mut messages[index]) {
+        if let Some(saved) = counts.elide(&mut messages[index]) {
             sizes[index] = sizes[index].saturating_sub(saved);
             elided.push(index);
         }
@@ -321,7 +517,7 @@ pub(crate) fn fit(
     if current > compact_at {
         let mut index = state.elided_before;
         while index < protected_from && current > target {
-            if let Some(saved) = elide_tool_results(&mut messages[index]) {
+            if let Some(saved) = counts.elide(&mut messages[index]) {
                 sizes[index] = sizes[index].saturating_sub(saved);
                 elided.push(index);
                 current = estimate(&sizes, state);
@@ -500,6 +696,7 @@ mod tests {
             10,
             &ContextBudget::new(10_000),
             &mut state,
+            &mut MessageSizes::default(),
         )
         .unwrap();
         assert_eq!(report.elided_tool_results, 0);
@@ -518,7 +715,16 @@ mod tests {
         let mut state = ContextState::default();
         let mut instructions = String::new();
         let mut first = messages.clone();
-        let report = fit(&mut instructions, &mut first, 0, 0, &budget, &mut state).unwrap();
+        let report = fit(
+            &mut instructions,
+            &mut first,
+            0,
+            0,
+            &budget,
+            &mut state,
+            &mut MessageSizes::default(),
+        )
+        .unwrap();
         assert!(report.elided_tool_results > 0);
         assert!(report.estimated_input_tokens <= budget.threshold(50));
         assert_eq!(report.dropped_messages, 0);
@@ -540,7 +746,16 @@ mod tests {
         let elided_before = state.elided_before;
         messages.extend(tool_round("call6", "short"));
         let mut second = messages.clone();
-        let again = fit(&mut instructions, &mut second, 0, 0, &budget, &mut state).unwrap();
+        let again = fit(
+            &mut instructions,
+            &mut second,
+            0,
+            0,
+            &budget,
+            &mut state,
+            &mut MessageSizes::default(),
+        )
+        .unwrap();
         assert!(state.elided_before >= elided_before);
         assert_eq!(again.elided_tool_results, report.elided_tool_results);
         assert_eq!(first[..first.len() - 1], second[..first.len() - 1]);
@@ -568,6 +783,7 @@ mod tests {
             0,
             &budget,
             &mut state,
+            &mut MessageSizes::default(),
         )
         .unwrap();
         assert!(report.dropped_messages > 0);
@@ -596,7 +812,16 @@ mod tests {
         let mut run = |messages: &[Arc<Message>], budget: &ContextBudget| {
             let mut request = messages.to_vec();
             let mut instructions = String::new();
-            let report = fit(&mut instructions, &mut request, 0, 0, budget, &mut state).unwrap();
+            let report = fit(
+                &mut instructions,
+                &mut request,
+                0,
+                0,
+                budget,
+                &mut state,
+                &mut MessageSizes::default(),
+            )
+            .unwrap();
             assert_eq!(instructions, "", "nothing was left out");
             (request, report)
         };
@@ -636,6 +861,7 @@ mod tests {
                 0,
                 &budget,
                 state,
+                &mut MessageSizes::default(),
             )
             .unwrap()
         };
@@ -657,7 +883,16 @@ mod tests {
         let mut state = ready(2, long_text(1_000));
         let mut instructions = String::new();
         let budget = ContextBudget::new(1_500);
-        let report = fit(&mut instructions, &mut messages, 0, 0, &budget, &mut state).unwrap();
+        let report = fit(
+            &mut instructions,
+            &mut messages,
+            0,
+            0,
+            &budget,
+            &mut state,
+            &mut MessageSizes::default(),
+        )
+        .unwrap();
         assert_eq!(
             (report.summarized_messages, report.dropped_messages),
             (0, 4)
@@ -711,6 +946,7 @@ mod tests {
             0,
             &ContextBudget::new(1_024),
             &mut state,
+            &mut MessageSizes::default(),
         )
         .unwrap_err();
         assert!(matches!(error, Error::ContextBudgetExceeded));
@@ -740,5 +976,108 @@ mod tests {
                 .is_err()
         );
         assert!(ContextBudget::new(8_000).validate().is_ok());
+    }
+
+    fn text_message(role: usize, text: String) -> Arc<Message> {
+        Arc::new(if role == 0 {
+            Message::user(text)
+        } else {
+            Message::assistant(text)
+        })
+    }
+
+    /// Runs the same growing conversation with and without counting, and with the token reports of
+    /// providers whose tokenizers differ from ours by up to a factor of three.
+    #[test]
+    fn a_request_is_only_left_uncounted_when_counting_would_not_change_it() {
+        let samples = [
+            "let total = items.iter().map(|item| item.price).sum::<u64>();\n",
+            "\u{4f60}\u{597d}\u{ff0c}\u{4e16}\u{754c}\u{3002}",
+            "\u{1f600}\u{1f680}\u{e000}\u{e001}",
+            "a b c d e f g h i j ",
+        ];
+        let budget = ContextBudget::new(4_000);
+        let (mut skipped, mut counted) = (0, 0);
+        for provider_percent in [0u64, 30, 60, 100, 180, 300] {
+            for (index, sample) in samples.iter().enumerate() {
+                let fixed = FixedParts {
+                    tools: vec!["{\"name\":\"read_file\"}".into()],
+                    documents: Vec::new(),
+                };
+                let mut messages: Vec<Arc<Message>> = Vec::new();
+                let (mut quick, mut exact) = (ContextState::default(), ContextState::default());
+                let mut sizes = MessageSizes::default();
+                let mut reported = None;
+                for step in 0..40 {
+                    messages.push(text_message(
+                        step % 2,
+                        sample.repeat(1 + (step * 7 + index) % 5),
+                    ));
+                    if step % 2 == 1 {
+                        continue;
+                    }
+                    let run = |state: &mut ContextState, sizes: &mut MessageSizes, quick: bool| {
+                        let mut request = messages.clone();
+                        let mut instructions = "Be brief.".to_owned();
+                        let history = messages.len() - 1;
+                        let report = if quick {
+                            fit_step(
+                                &mut instructions,
+                                &mut request,
+                                history,
+                                &fixed,
+                                &budget,
+                                state,
+                                sizes,
+                                reported,
+                            )
+                        } else {
+                            state.calibrate(reported);
+                            let tokens = fixed.size(&instructions, count_tokens);
+                            fit(
+                                &mut instructions,
+                                &mut request,
+                                history,
+                                tokens,
+                                &budget,
+                                state,
+                                &mut MessageSizes::default(),
+                            )
+                        };
+                        (instructions, request, report.unwrap())
+                    };
+                    let (instructions, request, exact_report) =
+                        run(&mut exact, &mut MessageSizes::default(), false);
+                    let (quick_instructions, quick_request, quick_report) =
+                        run(&mut quick, &mut sizes, true);
+                    assert_eq!(
+                        (&instructions, &request),
+                        (&quick_instructions, &quick_request)
+                    );
+                    if quick.uncounted.is_some() {
+                        skipped += 1;
+                        assert_eq!(quick_report.dropped_messages, 0);
+                        assert!(exact_report.untrimmed_tokens <= budget.summarize_at());
+                    } else {
+                        counted += 1;
+                        // Undoing the scale in `fit` can round the estimate down by one or two.
+                        let near = |a: u64, b: u64| a.abs_diff(b) <= 4;
+                        assert!(near(
+                            quick_report.untrimmed_tokens,
+                            exact_report.untrimmed_tokens
+                        ));
+                        assert_eq!(quick.elided_before, exact.elided_before);
+                        assert_eq!(quick.dropped_history, exact.dropped_history);
+                    }
+                    let tokens = fixed.size(&instructions, count_tokens)
+                        + request.iter().map(|m| message_tokens(m)).sum::<u64>();
+                    reported = (provider_percent > 0).then(|| tokens * provider_percent / 100);
+                }
+            }
+        }
+        assert!(
+            skipped > 100 && counted > 100,
+            "{skipped} skipped, {counted} counted"
+        );
     }
 }

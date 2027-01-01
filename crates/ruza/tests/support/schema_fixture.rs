@@ -119,8 +119,14 @@ pub async fn strip_v20(pool: &sqlx::SqlitePool) {
 
 #[allow(dead_code)]
 pub async fn strip_v22(pool: &sqlx::SqlitePool) {
-    // Version 23 added `model_replies`, version 24 the channel tables.
+    // Version 23 added `model_replies`, version 24 the channel tables,
+    // version 25 `agent_messages` and the index `runs_open`.
+    sqlx::query("DROP INDEX IF EXISTS runs_open")
+        .execute(pool)
+        .await
+        .unwrap();
     for table in [
+        "agent_messages",
         "channel_deliveries",
         "channel_threads",
         "model_replies",

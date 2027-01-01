@@ -238,7 +238,7 @@ async fn legacy_migration_preserves_identifiers_states_and_backup() {
             .fetch_one(&pool)
             .await
             .unwrap(),
-        24
+        25
     );
     let rows = sqlx::query("SELECT c.id,n.node_path,n.status FROM calls c JOIN node_instances n ON n.id=c.node_instance_id ORDER BY c.id").fetch_all(&pool).await.unwrap();
     assert_eq!(rows.len(), 3);
@@ -555,7 +555,7 @@ async fn version_two_upgrade_is_atomic_and_backed_up() {
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            if conflicting { 2 } else { 24 }
+            if conflicting { 2 } else { 25 }
         );
         let data: String = sqlx::query_scalar("SELECT data FROM threads WHERE id=?")
             .bind(&thread.id)
@@ -712,7 +712,7 @@ async fn version_three_upgrade_is_atomic_and_backed_up() {
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            if conflicting { 3 } else { 24 }
+            if conflicting { 3 } else { 25 }
         );
         let data: String = sqlx::query_scalar("SELECT data FROM threads WHERE id=?")
             .bind(&thread.id)
@@ -840,7 +840,7 @@ async fn version_four_upgrade_is_atomic_and_backed_up() {
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            if conflicting { 4 } else { 24 }
+            if conflicting { 4 } else { 25 }
         );
         let data: String = sqlx::query_scalar("SELECT data FROM threads WHERE id=?")
             .bind(&thread.id)
@@ -970,7 +970,7 @@ async fn version_five_upgrade_is_atomic_and_backed_up() {
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            if conflicting { 5 } else { 24 }
+            if conflicting { 5 } else { 25 }
         );
         let data: String = sqlx::query_scalar("SELECT data FROM threads WHERE id=?")
             .bind(&thread.id)
@@ -1114,7 +1114,7 @@ async fn version_six_upgrade_backfills_wait_order_and_timer_deadline() {
             continue;
         }
         let runtime = upgraded.unwrap();
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
         let (created, seconds, nanos): (i64, i64, i64) =
             sqlx::query_as("SELECT created_seq,wake_at_s,wake_at_ns FROM waits WHERE id=?")
                 .bind(&wait.id)
@@ -1240,7 +1240,7 @@ async fn version_seven_upgrade_rewrites_events_to_public_codes() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
     runtime
         .shutdown(std::time::Duration::from_secs(2))
         .await
@@ -1386,7 +1386,7 @@ async fn version_eight_upgrade_preserves_event_history_and_rolls_back() {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, if corrupt { 8 } else { 24 });
+        assert_eq!(version, if corrupt { 8 } else { 25 });
         let raw: String = sqlx::query_scalar("SELECT data FROM runs WHERE id=?")
             .bind(&run.id)
             .fetch_one(&pool)
@@ -1521,7 +1521,7 @@ async fn version_nine_upgrade_adds_resume_receipts_atomically_and_backs_up() {
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            if collision { 9 } else { 24 }
+            if collision { 9 } else { 25 }
         );
         if collision {
             assert_eq!(
@@ -1695,7 +1695,7 @@ async fn version_ten_upgrade_adds_previews_atomically_and_preserves_openable_bac
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            if collision { 10 } else { 24 }
+            if collision { 10 } else { 25 }
         );
         assert_eq!(
             sqlx::query_scalar::<_, String>("SELECT data FROM threads WHERE id=?")
@@ -1838,7 +1838,7 @@ async fn version_eleven_rejects_corrupt_preview_structure_without_rewriting_it()
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            24
+            25
         );
         let original: Option<String> =
             sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name='agent_previews'")
@@ -1884,7 +1884,7 @@ async fn version_eleven_still_validates_version_ten_receipt_constraints() {
             .fetch_one(&pool)
             .await
             .unwrap(),
-        24
+        25
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
@@ -2294,7 +2294,7 @@ async fn version_seven_upgrade_preserves_public_and_unknown_event_payloads_on_re
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            24
+            25
         );
         pool.close().await;
     }
@@ -2477,7 +2477,7 @@ async fn legacy_tool_approval_snapshots_resume_root_and_nested_runs_without_rewr
             .fetch_one(&pool)
             .await
             .unwrap(),
-        24
+        25
     );
     pool.close().await;
 }
@@ -2548,7 +2548,7 @@ async fn legacy_tool_snapshot_permission_schema_and_unknown_changes_conflict() {
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            24
+            25
         );
         pool.close().await;
     }

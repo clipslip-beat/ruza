@@ -76,7 +76,7 @@ async fn v15_upgrade_preserves_state_and_creates_restorable_v16_backup() {
             .fetch_one(&pool)
             .await
             .unwrap(),
-        24
+        25
     );
     for table in [
         "schedules",

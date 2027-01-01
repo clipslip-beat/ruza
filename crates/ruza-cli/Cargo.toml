@@ -44,8 +44,9 @@ tokio-tungstenite = "0.29.0"
 tokio-util = { version = "0.7", features = ["rt"] }
 
 [features]
-default = ["mcp", "otel", "code-mode"]
+default = ["mcp", "otel", "code-mode", "feishu"]
 code-mode = ["ruza/code-mode"]
+feishu = ["ruza/feishu"]
 wasm = ["ruza/wasm"]
 code-mode-wasm = ["code-mode", "wasm", "ruza/code-mode-wasm"]
 mcp = ["ruza-server/mcp"]

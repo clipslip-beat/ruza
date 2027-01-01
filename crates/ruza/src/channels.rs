@@ -59,6 +59,9 @@
 //! # }
 //! ```
 
+#[cfg(feature = "feishu")]
+pub mod feishu;
+
 use crate::{
     Approval, ApprovalStatus, Error, ErrorCode, Result, Run, RunId, RunStatus, Runtime, StartRun,
     Target, Thread, ThreadId, harness::ThreadInboxItem,

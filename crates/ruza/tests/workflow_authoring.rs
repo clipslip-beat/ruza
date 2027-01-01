@@ -663,11 +663,38 @@ async fn declined_reason_reaches_next_real_model_request_root_and_nested_out_of_
     }
 }
 
-fn assert_single_denial_feedback(snapshot: &str, tool_name: &str, reason: &str) {
+async fn assert_single_denial_feedback(
+    pool: &sqlx::SqlitePool,
+    run: &str,
+    tool_name: &str,
+    reason: &str,
+) {
     use rig_core::message::{Message, UserContent};
-    let envelope: Value = serde_json::from_str(snapshot).unwrap();
-    let state: rig_agent::run::AgentRun =
-        serde_json::from_value(envelope["state"].clone()).unwrap();
+    // Answers wait in the state until every call of the turn has one, so both parts are needed.
+    let (node, snapshot): (String, String) =
+        sqlx::query_as("SELECT node_instance_id,snapshot FROM agent_snapshots WHERE run_id=?")
+            .bind(run)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT data FROM agent_messages WHERE node_instance_id=? ORDER BY position",
+    )
+    .bind(node)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut envelope: Value = serde_json::from_str(&snapshot).unwrap();
+    let history = envelope["messages"][0].as_u64().unwrap() as usize;
+    let mut messages = rows
+        .iter()
+        .map(|row| serde_json::from_str::<Value>(row).unwrap());
+    let earlier: Vec<Value> = messages.by_ref().take(history).collect();
+    if history > 0 {
+        envelope["state"]["chat_history"] = earlier.into();
+    }
+    envelope["state"]["new_messages"] = messages.collect();
+    let state: rig_agent::run::AgentRun = serde_json::from_value(envelope["state"].take()).unwrap();
     // The Done state also stores a copy of the response; count logical tool feedback only in the canonical conversation.
     let results = state
         .canonical_history()
@@ -834,13 +861,7 @@ fn suspension_cold_harness() {
                 sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.join("db.sqlite").display()))
                     .await
                     .unwrap();
-            let snapshot: String =
-                sqlx::query_scalar("SELECT snapshot FROM agent_snapshots WHERE run_id=?")
-                    .bind(run)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            assert_single_denial_feedback(&snapshot, "protected", "COLD_DECLINE_REASON");
+            assert_single_denial_feedback(&pool, run, "protected", "COLD_DECLINE_REASON").await;
             let started: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM calls WHERE run_id=? AND status='started'",
             )
@@ -933,8 +954,7 @@ fn decline_commit_before_wake_sigkill_preserves_one_feedback_and_no_effect() {
             assert_eq!(approval.reason.as_deref(),Some("COLD_DECLINE_REASON"));
             let denied:i64=sqlx::query_scalar("SELECT count(*) FROM events WHERE run_id=? AND json_extract(data,'$.type')='tool-output-denied'").bind(&approval.run_id).fetch_one(&pool).await.unwrap();
             assert_eq!(denied,1);
-            let snapshot:String=sqlx::query_scalar("SELECT snapshot FROM agent_snapshots WHERE run_id=?").bind(&approval.run_id).fetch_one(&pool).await.unwrap();
-            assert_single_denial_feedback(&snapshot, "protected", "COLD_DECLINE_REASON");
+            assert_single_denial_feedback(&pool, &approval.run_id, "protected", "COLD_DECLINE_REASON").await;
             assert!(!dir.path().join("effect").exists());
             pool.close().await;
         });
@@ -1250,13 +1270,7 @@ async fn decline_while_sibling_outcome_unknown_persists_feedback_without_dispatc
         ))
         .await
         .unwrap();
-        let snapshot: String =
-            sqlx::query_scalar("SELECT snapshot FROM agent_snapshots WHERE run_id=?")
-                .bind(&run.id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_single_denial_feedback(&snapshot, "denied", "UNKNOWN_DECLINE_REASON");
+        assert_single_denial_feedback(&pool, &run.id, "denied", "UNKNOWN_DECLINE_REASON").await;
         pool.close().await;
         runtime
             .resolve(

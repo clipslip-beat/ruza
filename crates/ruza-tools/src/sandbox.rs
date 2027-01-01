@@ -90,10 +90,32 @@ fn plain(script: &str) -> tokio::process::Command {
         command.arg("/C").arg(script);
         command
     } else {
-        let mut command = tokio::process::Command::new("sh");
-        command.arg("-c").arg(script);
+        let mut command = tokio::process::Command::new(posix_shell());
+        // The last argument is `$0`, the name the shell uses in its messages.
+        command.arg("-c").arg(script).arg("sh");
         command
     }
+}
+
+/// The program to run as `sh`.
+///
+/// On macOS `/bin/sh` only looks up which shell this link points to and starts that one in its place,
+/// which takes longer than most short commands. Starting it through the link has the same effect,
+/// because a shell that is called `sh` acts as one.
+fn posix_shell() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        const SELECTED: &str = "/private/var/select/sh";
+        let known = |path: PathBuf| {
+            ["/bin/bash", "/bin/dash", "/bin/zsh"]
+                .iter()
+                .any(|shell| path == Path::new(shell))
+        };
+        if std::fs::canonicalize(SELECTED).is_ok_and(known) {
+            return SELECTED;
+        }
+    }
+    "sh"
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
@@ -231,9 +253,10 @@ fn confined(
     command
         .arg("-p")
         .arg(profile)
-        .arg("sh")
+        .arg(posix_shell())
         .arg("-c")
-        .arg(script);
+        .arg(script)
+        .arg("sh");
     Ok(PreparedCommand::plain(command))
 }
 

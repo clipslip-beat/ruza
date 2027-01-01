@@ -81,6 +81,7 @@ cargo install --locked ruza-cli --version 0.1.0-alpha.2 --features iroh,wasm    
 | `code-mode` | 是 | 基于内置 QuickJS 引擎的 JavaScript 代码模式（`--code-mode`） |
 | `wasm` | 否 | WebAssembly 插件工具（`--wasm-plugin-dir`、`[wasm_plugins]`） |
 | `code-mode-wasm` | 否 | 基于 WebAssembly 组件的代码模式（`--code-mode-wasm`）；隐含启用 `code-mode` 和 `wasm` |
+| `feishu` | 是 | 通过 `serve --feishu` 运行飞书或 Lark 机器人 |
 | `iroh` | 否 | 对等节点认证 QUIC：`serve --iroh`、`remote`、`sync`、`iroh-id`、`agent-binding`、远程 Agent |
 
 ## 使用 SDK 构建
@@ -174,7 +175,7 @@ runtime.decline_tool_call(&run.id, &call_id, Some("use the staging account".into
 | `with_response_cache` | 在设定时间内复用曾促成成功运行的相同请求回复：不消耗 token，但工具与审查仍照常运行。按线程资源（通常是某个用户）相互隔离，除非使用 `ResponseCache::shared` |
 | `with_fallback_models` | 当调用在发布任何输出前失败时，按顺序尝试的模型列表 |
 | `with_tool_search` | 仅向模型暴露常驻工具与 `search_tools`；搜索返回的工具从下一步起即可调用 |
-| `with_delegates` | 允许 Agent 将任务委派给子 Agent（`Registry::local_delegate_binding`，或通过 iroh 委派给远程节点） |
+| `with_delegates` | 允许 Agent 将任务委派给子 Agent（`Registry::local_delegate_binding`，或通过 iroh 委派给远程节点）；`with_delegate_description` 用于向模型说明每个子 Agent 的用途 |
 
 - `AgentModel::router("provider/model")` 使用与 CLI 相同的提供方；`AgentModel::Scripted` 在测试中重放固定回合。
 - 预算：`Runtime::start_with_budget`（或 `POST /v1/runs` 上的 `budget`）为当前运行及其委派的所有内容限制模型调用次数、工具调用次数、token 数、子运行数以及估算费用。费用上限 `max_cost_micro_usd` 的单位为百万分之一美元（`500000` 即 0.50 美元），并在每次模型调用前检查，因此刚好超出上限的那次调用仍会完成。一旦有调用没有已知价格，就不再发起新的模型调用。
@@ -216,6 +217,9 @@ registry.register_workflow(Workflow::new("triage", "1", N::sequence("root", vec!
 - **工作记忆**：按线程或资源（例如某个用户）存储的文本，通过 `Runtime::get_working_memory` / `update_working_memory` 使用比较并交换修订号进行更新，或者由模型通过 `Registry::register_working_memory_tool`（工具 `ruza_memory_update`）更新。
 - **观测笔记**：`Registry::set_observation_memory` 从每次成功的 Agent 运行中保存简短笔记，并提供给同一线程的后续运行。`set_semantic_observation_memory` 则改由模型来撰写这些笔记；设置 `scope: ObservationScope::Resource` 后，笔记会跟随资源（例如某个用户）跨越其所有线程。宿主可使用 `add_observation`、`list_observations` 和 `prune_observations` 管理笔记。
 - **标题**：`Registry::set_thread_titles(ThreadTitleConfig::new(model_ref))` 会在线程完成首个成功回合后为其生成标题。仅占位标题会被替换；人工设置的标题会保留。
+- **分叉线程**：`Runtime::fork_thread` 会创建线程副本，或仅复制截至某次运行为止的记录，使两边能各自向不同方向继续发展。原线程保持不变。
+- **迁移线程**：`Runtime::export_thread` 会将线程连同其消息、笔记及已结束的运行导出为单个 JSON 文档；`import_thread` 则将其写入另一个工作区，供后续运行继续读取同一段对话（[示例](#将会话迁往服务端并迁回)）。
+- **删除**：`Runtime::delete_thread` 会永久删除一个线程，包括其中的消息、笔记、文档、运行以及这些运行启动的工作。`delete_resource` 则会删除某个资源（例如单个用户）的全部相关数据。只要仍有运行尚未结束，这两个操作都会失败，且不会删除任何内容。数据库文件中释放出的空间会被覆写；升级时在旁留下的备份文件需由你自行删除。
 - **召回**：`register_message_recall` 和 `register_semantic_recall` 按相似度检索早期的消息或文档，并在运行准入时冻结命中结果。消息召回会比对每条消息的前 16 KiB。放不下的命中结果会被略去：命中文本长度受策略 `max_chars` 限制，且单次运行中记忆与检索文本合计最多占用 16 KiB。
 
 ### 检索
@@ -250,7 +254,16 @@ runtime
 - 确认未送达的消息会重新发送。如果因进程中止或平台未响应而无法判断送达状态，该次投递会标记为 `Unknown` 并等待 `resolve_channel_delivery` 处理，而不会重复发送。如果平台会自动忽略重复的 ID，可通过 `dedupe_window` 说明这一点，运行时便会自行重试。
 - 当通道配置了审批人时，工具审批请求会发送到该会话中，且 `decide_channel_approval` 仅接受来自该会话内这些审批人的答复。委派的子 Agent 所等待的审批暂不会发送。
 
-Ruza 暂未内置针对特定平台的适配器。完整示例请参阅[模块文档](https://docs.rs/ruza/latest/ruza/channels/)。
+启用 `feishu` 特性后，即可使用飞书与 Lark 适配器 `ruza::channels::feishu::Feishu`。它通过平台的长连接接收消息，因此机器人无需公网地址：
+
+```rust
+let feishu = Feishu::new(FeishuConfig::new(app_id, app_secret).with_allowed_senders(["ou_7d8a6e"]))?;
+registry.register_channel(ChannelConfig::new("feishu", target), Arc::new(feishu.clone()))?;
+let runtime = Runtime::open("bot.sqlite", registry).await?;
+feishu.listen(&runtime, "feishu").await?;
+```
+
+[`ruza serve --feishu`](#飞书机器人) 无需编写代码即可实现相同效果。如需接入其他平台，完整示例请参阅[模块文档](https://docs.rs/ruza/latest/ruza/channels/)。
 
 ### 评估
 
@@ -303,7 +316,7 @@ let run = client.start(StartRequest { /* request_id, thread_id, target, input, �
 let mut events = client.socket(&run.id, 0).await?;           // resume later from events.cursor()
 ```
 
-`ServerConfig` 还可以接收 Webhook、浏览器源、静态资源、用于检索的向量嵌入器、MCP 导出以及 OTLP 端点。`ruza-tui` 同样是一个库：`ruza` 界面可针对任何 `/v1` 服务端运行。
+`ServerConfig` 还可以接收[用户配置](#多用户)、Webhook、浏览器源、静态资源、用于检索的向量嵌入器、MCP 导出以及 OTLP 端点。`ruza-tui` 同样是一个库：`ruza` 界面可针对任何 `/v1` 服务端运行。
 
 ### 可观测性
 
@@ -325,6 +338,7 @@ println!("{} input tokens, cost {:?}", usage.total.input_tokens, usage.total.cos
 | Crate | 特性 | 启用内容 |
 |---|---|---|
 | `ruza` | `mcp` | MCP 客户端与服务端（`ruza::mcp`） |
+| `ruza` | `feishu` | 将飞书与 Lark 接入为消息通道（`ruza::channels::feishu`） |
 | `ruza` | `iroh` | 点对点传输与跨进程委派（`ruza::network`） |
 | `ruza` | `otel` | OpenTelemetry OTLP 链路追踪导出 |
 | `ruza` | `code-mode` | 基于 QuickJS 的 JavaScript 代码模式 |
@@ -338,14 +352,14 @@ println!("{} input tokens, cost {:?}", usage.total.input_tokens, usage.total.cos
 
 `ruza-server`（以及 `ruza serve`）通过 HTTP 和 WebSocket 暴露运行时；`ruza-client` 是覆盖所有接口的强类型客户端。
 
-- **鉴权。** 当服务端配置了令牌时（非回环地址始终要求），发送 `Authorization: Bearer <token>`。浏览器无法在 WebSocket 上设置请求头：向 `POST /v1/ws-tickets` 发送 `{"run_id": …}` 会返回一个有效期 30 秒的单次票据；连接时使用 `?ticket=…`。
+- **鉴权。** 当服务端配置了令牌时（非回环地址始终要求），发送 `Authorization: Bearer <token>`。浏览器无法在 WebSocket 上设置请求头：向 `POST /v1/ws-tickets` 发送 `{"run_id": …}` 会返回一个有效期 30 秒的单次票据；连接时使用 `?ticket=…`。[用户](#多用户)各自拥有独立的令牌，且只能看到自己的线程。
 - **错误**格式为 `{"error":{"code":…,"message":…}}`。用不同的请求复用同一 `request_id` 会返回 409，未通过 schema 校验的输入返回 422。在忙碌线程上发起第二次运行会返回 409 `thread_busy`，历史记录无法满足上下文预算会返回 422 `context_budget_exceeded`，正在停止的运行时会返回 503 `shutting_down`。
 - **事件。** `GET /v1/runs/{id}/events?after=SEQ&limit=N` 分页读取持久化日志；`GET /v1/runs/{id}/events/ws?after=SEQ` 流式传输该日志。重连时携带你最后见到的 `seq`。`/v1/runs/{id}/progress/ws` 传输实时工具输出，尽最大努力投递且不重放。
 
 | 模块 | 端点 |
 |---|---|
 | 目录 | `GET /v1/catalog`、`GET /v1/definitions/{kind}/{id}/versions[/{version}]` |
-| 线程 | `GET,POST /v1/threads`、`GET,PUT /v1/threads/{id}`、`GET /v1/threads/{id}/messages`、`POST /v1/threads/{id}/compact` |
+| 线程 | `GET,POST /v1/threads`、`GET,PUT,DELETE /v1/threads/{id}`、`GET /v1/threads/{id}/messages`、`POST /v1/threads/{id}/compact`、`POST /v1/threads/{id}/fork`、`GET /v1/threads/{id}/export`、`POST /v1/threads/import`、`DELETE /v1/resources/{id}`（删除某个用户或其他资源的全部数据） |
 | 线程收件箱 | `GET,POST /v1/threads/{id}/inbox`、`POST /v1/threads/{id}/inbox/{inbox_id}/cancel` |
 | 运行 | `GET,POST /v1/runs`（请求体：`request_id`、`thread_id`、`target`、`input`，可选 `budget`、`request_context`）、`GET /v1/runs/{id}`、`GET /v1/runs/suspended`、`POST /v1/runs/{id}/cancel`、`GET /v1/runs/{id}/nodes` |
 | 审批 | `GET /v1/runs/{id}/approvals`、`POST /v1/runs/{id}/tool-calls/{call_id}/approve`、`POST /v1/runs/{id}/tool-calls/{call_id}/decline`（`{"reason": …}`） |
@@ -387,9 +401,11 @@ ruza --server https://agents.example.com    # any ruza client; reads RUZA_TOKEN
 | 参数 | 用途 |
 |---|---|
 | `--database`、`--bind`、`--token-env` | 存储路径（默认 `ruza.db`）、监听地址（默认 `127.0.0.1:4111`）和 Bearer 令牌环境变量；非回环地址必须配置令牌 |
+| `--users FILE` | 拥有各自令牌与线程的用户（[见下文](#多用户)） |
 | `--allowed-origin`、`--assets` | 允许一个浏览器源，并在 API 旁提供静态文件目录服务 |
 | `--model`、`--base-url`、`--cd`、`--approval` | 在指定项目目录上提供编程 Agent 服务 |
 | `--code-mode`、`--code-mode-wasm`、`--wasm-plugin-dir` | 代码模式与 WebAssembly 插件工具 |
+| `--feishu FILE` | 飞书或 Lark 机器人（[见下文](#飞书机器人)） |
 | `--webhooks FILE` | 外部事件端点（[见下文](#通过外部事件触发运行)） |
 | `--background-workflow TOOL=WORKFLOW@VERSION`、`--background-agents FILE` | 启动后台工作的工具（[SDK 指南](#后台工作流与远程-agent)） |
 | `--observation-memory`、`--observation-model`、`--reflection-model` | Agent 的对话笔记（[记忆](#记忆)） |
@@ -398,6 +414,53 @@ ruza --server https://agents.example.com    # any ruza client; reads RUZA_TOKEN
 | `--openai-embedding-model` | 用于文档与检索端点的向量嵌入模型 |
 | `--otlp-endpoint` | 将链路追踪导出到 OpenTelemetry 收集器 |
 | `--iroh` 及 `--iroh-*`、`--agent-export`、`--agent-allow`、`--print-ticket` | [基于 iroh 的对等网络](#基于-iroh-的对等网络) |
+
+### 多用户
+
+`ruza serve --users users.json` 会在服务端令牌之外，为每位用户分配各自的令牌：
+
+```json
+[{"name":"ann","token_env":"ANN_TOKEN"},{"name":"bob","token_env":"BOB_TOKEN"}]
+```
+
+Ann 的线程、笔记和文档都归属于资源 `user:ann`。使用她的令牌，她可以发起并跟踪运行、审批其中的工具调用，以及删除自己的数据；而访问 Bob 的任何内容都会返回 404，就像那些内容根本不存在一样。API 中的其余接口仍需要服务端自身的令牌（即 `--token-env`，启用该配置时必填），该令牌依然可以访问所有线程。若在自建服务端中使用，请设置 `ServerConfig::users`。
+
+所有用户共享服务端提供的 Agent 及其可触及的资源范围；因此，如果用户之间不能互相看到文件，切勿向他们提供对同一目录拥有文件或 Shell 工具权限的 Agent。目前不提供按用户划分的配额限制。
+
+### 将会话迁往服务端并迁回
+
+先在本地电脑上开始，再迁往运行时间更充裕或权限更高的服务端继续，最后把结果带回本地：
+
+```sh
+export RUZA_TOKEN=…    # 你在该服务端上的令牌
+ruza sessions export thr_… | ruza --server https://agents.example.com sessions import -
+ruza --server https://agents.example.com resume thr_…
+ruza --server https://agents.example.com sessions export thr_… | ruza sessions import -
+```
+
+迁移后会保留原有的会话 ID，因此导入操作会在目标端已有副本的基础上继续追加。如果两边副本都各自往前推进过，导入会被拒绝且不做任何更改。只有已结束的工作才会随会话迁出：请先结束或取消正在进行的运行。工作区文件不会随之迁移，需要通过 Git 另行同步；用于检索的文档同理。导出文件包含工具调用的返回结果，请像保护会话本身一样妥善保管该文件。
+
+### 飞书机器人
+
+通过 `ruza serve --feishu bot.json`，用户可以在聊天中直接与 Agent 对话。服务端会主动连接到平台，因此无需公网地址：
+
+```json
+{
+  "app_id": "cli_a1b2c3",
+  "app_secret_env": "FEISHU_APP_SECRET",
+  "agent": "ruza",
+  "allowed_senders": ["ou_7d8a6e"],
+  "approvers": ["ou_7d8a6e"]
+}
+```
+
+1. 在[开发者后台](https://open.feishu.cn/app)创建一个企业自建应用，开启机器人能力，并配置权限：`im:message:send_as_bot`、`im:message.p2p_msg:readonly`；如需在群聊中使用，还需添加 `im:message.group_at_msg:readonly`。
+2. 在环境变量 `FEISHU_APP_SECRET` 中填入应用的 App Secret 并启动服务端。`agent` 为服务端提供的 Agent ID，其中 `ruza` 指代通过 `--model` 启用的编程 Agent。
+3. 在开发者后台中，将事件与回调的订阅方式均设为长连接，订阅 `im.message.receive_v1` 事件与 `card.action.trigger` 回调，然后发布应用版本。
+
+用户通过各自的 Open ID（`ou_…`）进行标识，且该 ID 在不同应用中各不相同。如需查询自己的 ID，可先将 `allowed_senders` 留空并向机器人发送消息，日志中会记录被忽略的发送者 ID。设置为 `"*"` 表示允许所有能联系到该机器人的用户访问；此时编程 Agent 会向他们展示所在项目中的任意文件。需要审批的工具会在聊天中发起确认，且仅 `approvers` 中的成员可以作答。
+
+在群聊中，机器人仅在被 @ 时回复。每个聊天和每个话题都对应一段独立的对话，发送 `/new` 可重新开始。机器人目前仅支持读取文本，暂不支持图片或文件。如需接入 Lark，请在配置中添加 `"base_url": "https://open.larksuite.com"`。
 
 ### 通过外部事件触发运行
 
@@ -489,7 +552,7 @@ ruza --model ollama/qwen3-coder                     # local Ollama (no API key n
 | `ruza [PROMPT]` | 在当前项目中开启交互式会话（可选传入首条提示词） |
 | `ruza exec [PROMPT]` | 单次非交互式运行；回复输出到 stdout，活动输出到 stderr（[详情](#使用-exec-脚本化运行)） |
 | `ruza resume [ID]` | 重新打开最近的会话，或指定的 `thr_…` 会话 |
-| `ruza sessions [list\|rename\|archive]` | 列出、重命名或归档当前项目的会话（`--json` 用于脚本） |
+| `ruza sessions [rename\|archive\|fork\|export\|import\|delete]` | 列出、重命名、归档、创建副本、[迁移](#将会话迁往服务端并迁回)或删除当前项目的会话（`--json` 用于脚本） |
 | `ruza resolve [RUN] [CALL]` | 检查并对账崩溃后结果未知的调用 |
 | `ruza doctor` | 检查配置、提供方密钥、操作系统沙箱、MCP 设置以及会话存储 |
 | `ruza models` | 列出提供方或自定义 `--base-url` 端点公开的模型 |
@@ -544,6 +607,19 @@ Steps, conventions, and pointers to files next to this one.
 
 技能来自项目中的 `.ruza/skills/` 以及 `~/.ruza/skills/`（名称冲突时以项目中的为准）。Agent 会看到每项技能的名称与描述，仅当任务需要时才会通过 `load_skill` 工具读取完整内容。新会话会在首次回复后由会话模型生成标题。
 
+### 将提示词用作斜杠命令
+
+常用的提示词可以保存在 Markdown 文件中。项目中的 `.ruza/commands/review.md`，或对所有项目生效的 `~/.ruza/commands/review.md`，都会生成 `/review` 命令，且同样可在 `ruza exec` 中使用：
+
+```markdown
+---
+description: Review the staged changes
+---
+Review the staged changes. Look at $ARGUMENTS first, and run the tests before you answer.
+```
+
+`$ARGUMENTS` 代表命令后面的全部内容，`$1` 到 `$9` 则对应单个词（含空格的参数需加引号）。如果未使用占位符，参数会追加在末尾。`description` 为可选项。内置命令保留其原有名称；存在同名配置时，项目目录优先于主目录。
+
 ### 配置参考
 
 命令行参数覆盖环境变量，环境变量覆盖 `~/.ruza/config.toml`。设置 `RUZA_HOME` 可重定位整个 `~/.ruza` 目录。API Key 来自环境变量（或单次调用时的 `--api-key`），绝不会写入磁盘、快照或日志。
@@ -578,12 +654,12 @@ read_only = true
 | `web` | `true` | 提供 `web_fetch` 和 `web_search` 工具 |
 | `subagents` | `true` | 提供只读的 `explorer` 和 `reviewer` 子代理 |
 | `max_subagents` | `8` | 同时运行的子代理数，`1..=32`；超出后等待空闲槽位 |
-| `max_steps` | `100` | 每次提示词的模型调用次数上限，`1..=10000` |
+| `max_steps` | `1000` | 每次提示词的模型调用次数上限，`1..=10000` |
 | `max_output_tokens` | `8192` | 每次模型调用的输出 token 上限 |
 | `context_tokens` | 按模型而定（未知时为 `128000`） | 模型上下文窗口大小；每次请求保持在该值减去 `max_output_tokens` 之内 |
 | `compact_at_tokens` | `context_tokens` 的 25%（8192–120000） | 未摘要历史达到该 token 数时，为较早的消息生成摘要；`0` 表示关闭 |
 | `fallback_models` | `[]` | 当模型在回复前失败时，按顺序尝试的 `provider/model` 列表 |
-| `titles` | `true` | 在首次回复后使用会话模型为新会话生成标题（`ruza serve` 默认不开启） |
+| `titles` | `true` | 在首次回复后使用会话模型为新会话生成标题（`ruza exec` 和 `ruza serve` 默认不开启） |
 | `context_chars` | `400000` | 每次提示词附带的历史字符数 |
 | `compact_at_chars` | `context_chars` 的 75% | 客户端侧压缩，仅用于无法自行生成摘要的服务端；`0` 表示禁用 |
 | `[mcp_servers.<name>]` | — | MCP 工具服务端（[详情](#mcp-服务端)） |
@@ -632,6 +708,8 @@ ruza doctor                                  # verify config, provider keys, OS 
 | `/new`、`/clear` | 开启新会话 |
 | `/resume` | 打开会话选择器以恢复之前的会话 |
 | `/model [id]` | 列出已配置的模型或切换当前模型 |
+| `/image <path>` | 为下一条消息附带一张图片 |
+| `/fork [n]` | 在会话的副本中继续；`/fork 1` 会略去你的上一条消息，并将其放回输入框以便编辑。文件保持原样 |
 | `/rename <title>` | 重命名当前会话 |
 | `/undo` | 回滚上一回合的文件修改并告知 Agent |
 | `/diff` | 在对话记录中显示当前工作区的 `git diff` 输出 |
@@ -669,7 +747,7 @@ ruza resolve run_0193… nod_0193…:1:0 --output '{"status":"sent"}'   # it did
 ruza resolve run_0193… --output '"sent"' --end  # record it, but end the run there
 ```
 
-记录为已完成的调用会让该运行继续执行，并沿用启动时的 Agent，即相同的模型、审批与沙箱选项以及项目指令。如果其中任何一项有变化，`--end`（在 TUI 中为 `/resolve end`）会记录结果并就此结束该运行。`--failed` 同样会结束运行，除非该调用是由代码模式脚本发起的：此时脚本会收到失败信息。之后会话仍可接收新的提示词，但 Agent 不会看到已结束运行中的调用记录，因此如有需要，请提及当时发生了什么。
+记录为已完成的调用会让该运行继续执行，并沿用启动时的 Agent，即相同的模型、审批与沙箱选项以及项目指令。如果其中任何一项有变化，`--end`（在 TUI 中为 `/resolve end`）会记录结果并就此结束该运行。`--failed` 同样会结束运行，除非该调用是由代码模式脚本发起的：此时脚本会收到失败信息。之后会话仍可接收新的提示词，且 Agent 会获知失败或被取消的运行此前已做了什么：其中的工具调用、每次调用如何结束，以及哪些从未运行。
 
 每个工作区文件路径都会经过规范化处理，以阻断路径穿越和逃逸出项目根目录的符号链接，且每次编辑都会记录撤销检查点。`shell` 在操作系统沙箱（macOS 上为 Seatbelt，Linux 上为 Landlock）中执行：命令可以读取系统文件，但只能写入项目目录和临时目录，不能修改 `.git/hooks` 或 `.git/config`（包括 worktree 和子模块），且除非设置了 `--network` 或 `network = true`，否则没有网络访问权限。如果宿主机平台无法强制启用沙箱，命令会被拒绝执行，除非显式配置 `--sandbox off`。请仅在可随时销毁的环境中使用 `full-auto`。
 
@@ -793,8 +871,11 @@ cat task.md | ruza exec                                         # read prompt fr
 ruza exec --auto-edit "fix compiler warnings in src/"           # allow file edits without prompting
 ruza exec --full-auto --timeout 300 "run tests and fix bugs"    # non-interactive run with a 300 s timeout
 ruza exec --max-cost 0.50 "review the last commit"              # start no further model call after $0.50
+ruza exec --image shot.png "rebuild this page in index.html"    # PNG, JPEG, GIF or WebP, for models that read them
+ruza exec --output-schema bug.json "find the bug in src/parse.rs" | jq .line  # JSON that fits a schema, for scripts
 ruza exec --json "run the tests" > events.jsonl                 # stream every durable run event as JSONL
 ruza exec --session thr_0193… "now add unit tests for edge cases"
+ruza exec --session thr_0193… --fork "try it without the extra dependency"  # in a copy
 ```
 
 当 stdin 为终端时，`exec` 会提示审批，否则直接拒绝。按 `Ctrl+C` 会在退出前请求优雅取消运行；仅当运行成功时才返回退出码 `0`。

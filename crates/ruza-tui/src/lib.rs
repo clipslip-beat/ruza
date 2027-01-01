@@ -5,7 +5,9 @@
 //! reattaches to a run that is still waiting for approval.
 
 pub mod app;
+pub mod commands;
 pub mod composer;
+pub mod image;
 pub mod markdown;
 pub mod ui;
 pub mod worker;
@@ -41,6 +43,8 @@ pub struct Options {
     pub compact_at_chars: Option<usize>,
     /// Reverts a run's file changes; set for local sessions that keep checkpoints.
     pub undo: Option<worker::UndoHook>,
+    /// Prompts that people send as slash commands, from [`commands::discover`].
+    pub commands: Vec<commands::PromptCommand>,
     /// Messages shown when the interface opens, such as MCP servers that failed to start.
     pub notices: Vec<String>,
 }
@@ -52,7 +56,7 @@ pub async fn run(client: ApiClient, options: Options) -> std::io::Result<()> {
     let worker = worker::Worker::new(client, tx.clone())
         .with_context_window(options.context_window.clone())
         .with_undo(options.undo.clone());
-    tokio::spawn(worker.clone().bootstrap());
+    tokio::spawn(worker.clone().bootstrap(options.start == StartMode::Latest));
 
     // Terminal input is blocking, so it lives on its own thread.
     let input = tx.clone();
@@ -91,6 +95,7 @@ pub async fn run(client: ApiClient, options: Options) -> std::io::Result<()> {
         .with_prompt(options.prompt)
         .with_undo(undo_available)
         .with_compaction(options.compact_at_chars)
+        .with_commands(options.commands)
         .with_notices(options.notices);
     let mut dirty = true;
     let result = loop {

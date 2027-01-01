@@ -1221,6 +1221,7 @@ pub(crate) fn start(runtime: &Runtime) -> Result<()> {
     let weak: Weak<crate::runtime::Inner> = Arc::downgrade(&runtime.inner);
     let shutdown = runtime.inner.shutdown.clone();
     let pool = runtime.inner.pool.clone();
+    let queues = runtime.inner.queues.clone();
     // Subscribe before reading the ledger so new intents cannot fall into the window between reading and waiting.
     let mut notifications = runtime.subscribe();
     runtime.spawn_tracked(async move {
@@ -1238,10 +1239,24 @@ pub(crate) fn start(runtime: &Runtime) -> Result<()> {
             let now = tokio::time::Instant::now();
             retry.retain(|_, (deadline, _)| *deadline > now);
             let mut pending = false;
-            if active.len() < MAX_ACTIVE_RECONCILIATIONS {
-                if weak.strong_count() == 0 {
-                    break;
-                }
+            if weak.strong_count() == 0 {
+                break;
+            }
+            let any = queues
+                .look(
+                    crate::queues::Queue::ChildRuns,
+                    async |db: &mut sqlx::SqliteConnection| {
+                        let any: Option<i64> = sqlx::query_scalar(
+                            "SELECT 1 FROM child_invocations WHERE applied=0 AND json_extract(data,'$.history_lost')=0 LIMIT 1",
+                        )
+                        .fetch_optional(db)
+                        .await?;
+                        Ok(any)
+                    },
+                )
+                .await;
+            // A failed look is repeated by the pass itself.
+            if !matches!(any, Ok(None)) && active.len() < MAX_ACTIVE_RECONCILIATIONS {
                 // At most two pages per pass; stop once full, leaving the cursor at the last actually inspected position.
                 for _ in 0..2 {
                     let rows: std::result::Result<Vec<(i64, String, bool)>, _> = sqlx::query_as(
@@ -1442,9 +1457,12 @@ mod tests {
         let runtime = Runtime::open(&path, Registry::new()).await.unwrap();
         let pool = runtime.inner.pool.clone();
         let mut connections = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..pool.options().get_max_connections() {
             connections.push(pool.acquire().await.unwrap());
         }
+        let queues = runtime.inner.queues.clone();
+        connections.push(queues.writer.acquire().await.unwrap());
+        queues.changes.table_changed("child_invocations");
         runtime.wake();
         // Let the background scanner enter connection wait; it must not retain a strong reference to the workspace in the background.
         tokio::task::yield_now().await;
@@ -1452,6 +1470,7 @@ mod tests {
         let reopened = Runtime::open(&path, Registry::new()).await.unwrap();
         drop(connections);
         pool.close().await;
+        queues.writer.close().await;
         reopened
             .shutdown(std::time::Duration::from_secs(3))
             .await

@@ -18,6 +18,7 @@ use unicode_width::UnicodeWidthChar;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_COMPOSER_ROWS: usize = 8;
+const MAX_POPUP_ROWS: usize = 12;
 
 fn dim() -> Style {
     Style::default().fg(Color::DarkGray)
@@ -51,7 +52,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let matches = app.slash_matches();
     let popup_height =
         if app.approvals.is_empty() && app.declining.is_none() && app.reconciling.is_none() {
-            matches.len() as u16
+            matches.len().min(MAX_POPUP_ROWS) as u16
         } else {
             0
         };
@@ -80,11 +81,14 @@ pub fn draw(frame: &mut Frame, app: &App) {
         frame.render_widget(Paragraph::new(lines).block(block), panel_area);
     }
     if popup_height > 0 {
+        let selected = app.popup.min(matches.len() - 1);
         let lines: Vec<Line> = matches
             .iter()
             .enumerate()
-            .map(|(index, command)| {
-                let selected = index == app.popup.min(matches.len() - 1);
+            .skip((selected + 1).saturating_sub(MAX_POPUP_ROWS))
+            .take(MAX_POPUP_ROWS)
+            .map(|(index, (name, help))| {
+                let selected = index == selected;
                 let style = if selected {
                     Style::default()
                         .fg(Color::Cyan)
@@ -93,8 +97,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
                     Style::default()
                 };
                 Line::from(vec![
-                    Span::styled(format!("  {:<12}", command.name), style),
-                    Span::styled(command.help, dim()),
+                    Span::styled(format!("  {name:<12} "), style),
+                    Span::styled(*help, dim()),
                 ])
             })
             .collect();
@@ -1019,7 +1023,12 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect, selected: usize) {
         .title_bottom(Line::from(Span::styled(" Enter open · Esc close ", dim())));
     let inner_height = rect.height.saturating_sub(2) as usize;
     let lines: Vec<Line> = if app.threads.is_empty() {
-        vec![Line::from(Span::styled("  No sessions yet.", dim()))]
+        let text = if app.sessions_loaded {
+            "  No sessions yet."
+        } else {
+            "  Loading…"
+        };
+        vec![Line::from(Span::styled(text, dim()))]
     } else {
         let start = selected.saturating_sub(inner_height.saturating_sub(1));
         app.threads

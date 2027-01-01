@@ -65,6 +65,11 @@ pub enum Command {
         thread_id: String,
         title: String,
     },
+    /// Continue in a copy of a session, without its last `back` messages.
+    Fork {
+        thread_id: String,
+        back: usize,
+    },
     Cancel {
         run_id: String,
     },
@@ -117,6 +122,12 @@ pub enum AppEvent {
     Threads(Vec<Thread>),
     ThreadCreated(Thread),
     ThreadUpdated(Thread),
+    /// The session shown is a copy now, or a new one when nothing was left to copy.
+    Forked {
+        empty: bool,
+        /// The first message that was left out, to edit and send again.
+        draft: Option<String>,
+    },
     ThreadLoaded {
         thread: Thread,
         runs: Vec<RunHistory>,
@@ -284,6 +295,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         help: "pick a previous session",
     },
     SlashCommand {
+        name: "/fork",
+        help: "continue in a copy: /fork, or /fork 1 to edit your last message",
+    },
+    SlashCommand {
         name: "/rename",
         help: "rename the current session: /rename <title>",
     },
@@ -306,6 +321,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/resolve",
         help: "reconcile an unconfirmed call: /resolve [failed|completed|end [output]]",
+    },
+    SlashCommand {
+        name: "/image",
+        help: "attach a picture to your next message: /image <path>",
     },
     SlashCommand {
         name: "/export",
@@ -390,6 +409,8 @@ pub struct App {
     /// Tick at which the active run was attached, for the elapsed-time display.
     pub run_started_at: u64,
     pub ready: bool,
+    /// Whether the list of sessions has arrived; it is loaded when it is needed.
+    pub sessions_loaded: bool,
     pub quit: bool,
     quit_armed: bool,
     start: StartMode,
@@ -414,6 +435,9 @@ pub struct App {
     carry_summary: Option<String>,
     /// Note for the model attached to the next prompt (for example after an undo).
     pending_note: Option<String>,
+    commands: Vec<crate::commands::PromptCommand>,
+    /// Pictures for the next message.
+    images: Vec<Value>,
     wrapped_cache: Mutex<Vec<Option<WrappedCacheEntry>>>,
     last_max_scroll: AtomicUsize,
 }
@@ -444,6 +468,7 @@ impl App {
             ticks: 0,
             run_started_at: 0,
             ready: false,
+            sessions_loaded: false,
             quit: false,
             quit_armed: false,
             start: StartMode::New,
@@ -458,6 +483,8 @@ impl App {
             compacting: false,
             carry_summary: None,
             pending_note: None,
+            commands: Vec::new(),
+            images: Vec::new(),
             wrapped_cache: Mutex::new(Vec::new()),
             last_max_scroll: AtomicUsize::new(usize::MAX),
         }
@@ -480,6 +507,11 @@ impl App {
 
     pub fn with_compaction(mut self, at_chars: Option<usize>) -> Self {
         self.compact_at = at_chars;
+        self
+    }
+
+    pub fn with_commands(mut self, commands: Vec<crate::commands::PromptCommand>) -> Self {
+        self.commands = commands;
         self
     }
 
@@ -573,15 +605,21 @@ impl App {
     }
 
     /// Slash commands matching the composer, shown while the user types a command name.
-    pub fn slash_matches(&self) -> Vec<&'static SlashCommand> {
+    pub fn slash_matches(&self) -> Vec<(&str, &str)> {
         let text = self.composer.text();
         if !text.starts_with('/') || text.contains(char::is_whitespace) {
             return Vec::new();
         }
-        SLASH_COMMANDS
-            .iter()
-            .filter(|command| command.name.starts_with(text))
+        self.slash_commands()
+            .filter(|(name, _)| name.starts_with(text))
             .collect()
+    }
+
+    /// The name and help of every slash command: those of the program, and prompts of the user.
+    pub fn slash_commands(&self) -> impl Iterator<Item = (&str, &str)> {
+        let own = SLASH_COMMANDS.iter().map(|it| (it.name, it.help));
+        let prompts = self.commands.iter();
+        own.chain(prompts.map(|it| (it.name.as_str(), it.help.as_str())))
     }
 
     fn composer_accepts_text(&self) -> bool {
@@ -612,6 +650,7 @@ impl App {
             AppEvent::Ready { catalog, threads } => self.on_ready(catalog, threads),
             AppEvent::Threads(threads) => {
                 self.threads = threads;
+                self.sessions_loaded = true;
                 if let Some(Overlay::Sessions { selected }) = &mut self.overlay {
                     *selected = (*selected).min(self.threads.len().saturating_sub(1));
                 }
@@ -661,6 +700,16 @@ impl App {
                     self.attach(&run);
                 }
                 self.auto_approve()
+            }
+            AppEvent::Forked { empty, draft } => {
+                if empty {
+                    self.new_session();
+                }
+                if let Some(draft) = draft {
+                    self.composer.set(draft);
+                }
+                self.status = "continuing in a copy · files stay as they are".into();
+                Vec::new()
             }
             AppEvent::RunStarted(run) => {
                 self.attach(&run);
@@ -972,17 +1021,16 @@ impl App {
                 }
                 let matches = self.slash_matches();
                 let index = self.popup.min(matches.len().saturating_sub(1));
-                if self.composer.text() == "/"
-                    && let Some(command) = matches.get(index)
-                {
-                    self.composer.set(format!("{} ", command.name));
-                    self.popup = 0;
-                    return Vec::new();
-                }
-                if let Some(command) = matches.get(index)
-                    && self.composer.text() != command.name
-                {
-                    self.composer.set(command.name);
+                let chosen = matches.get(index).map(|(name, _)| (*name).to_owned());
+                if let Some(name) = chosen {
+                    if self.composer.text() == "/" {
+                        self.composer.set(format!("{name} "));
+                        self.popup = 0;
+                        return Vec::new();
+                    }
+                    if self.composer.text() != name {
+                        self.composer.set(name);
+                    }
                 }
                 self.popup = 0;
                 self.submit()
@@ -990,8 +1038,8 @@ impl App {
             KeyCode::Tab => {
                 let matches = self.slash_matches();
                 let index = self.popup.min(matches.len().saturating_sub(1));
-                if let Some(command) = matches.get(index) {
-                    self.composer.set(format!("{} ", command.name));
+                if let Some(completed) = matches.get(index).map(|(name, _)| format!("{name} ")) {
+                    self.composer.set(completed);
                     self.popup = 0;
                 }
                 Vec::new()
@@ -1006,19 +1054,17 @@ impl App {
             }
             KeyCode::Up => {
                 let matches = self.slash_matches();
-                if matches.is_empty() {
-                    self.composer.up();
-                } else {
-                    self.popup = self.popup.checked_sub(1).unwrap_or(matches.len() - 1);
+                match matches.len() {
+                    0 => self.composer.up(),
+                    count => self.popup = self.popup.checked_sub(1).unwrap_or(count - 1),
                 }
                 Vec::new()
             }
             KeyCode::Down => {
                 let matches = self.slash_matches();
-                if matches.is_empty() {
-                    self.composer.down();
-                } else {
-                    self.popup = (self.popup + 1) % matches.len();
+                match matches.len() {
+                    0 => self.composer.down(),
+                    count => self.popup = (self.popup + 1) % count,
                 }
                 Vec::new()
             }
@@ -1505,10 +1551,12 @@ impl App {
         if text.is_empty() {
             return Vec::new();
         }
-        if text.starts_with('/') {
+        let expanded = crate::commands::expand(&self.commands, &text);
+        if text.starts_with('/') && expanded.is_none() {
             self.composer.submit();
             return self.run_slash(&text);
         }
+        let text = expanded.unwrap_or(text);
         if !self.ready {
             self.status = "still connecting…".into();
             return Vec::new();
@@ -1533,6 +1581,17 @@ impl App {
             return self.compact();
         }
         self.send(text)
+    }
+
+    fn new_session(&mut self) {
+        self.reset_session();
+        self.queued.clear();
+        self.carry_summary = None;
+        self.pending_note = None;
+        self.images.clear();
+        self.history_chars = 0;
+        self.thread = None;
+        self.status = "new session".into();
     }
 
     fn compact(&mut self) -> Vec<Command> {
@@ -1577,8 +1636,14 @@ impl App {
                 ))
             }
         };
+        let images = std::mem::take(&mut self.images);
+        let shown = "\n[image]".repeat(images.len());
+        let input = match input {
+            Value::String(text) => crate::image::prompt(text, images),
+            input => input,
+        };
         self.scroll = 0;
-        self.transcript.push(Entry::User(text));
+        self.transcript.push(Entry::User(text + &shown));
         self.status = "working…".into();
         vec![Command::Send {
             thread_id: self.thread.as_ref().map(|t| t.id.clone()),
@@ -1608,13 +1673,7 @@ impl App {
                     self.status = "interrupt the current run before starting a new session".into();
                     return Vec::new();
                 }
-                self.reset_session();
-                self.queued.clear();
-                self.carry_summary = None;
-                self.pending_note = None;
-                self.history_chars = 0;
-                self.thread = None;
-                self.status = "new session".into();
+                self.new_session();
                 Vec::new()
             }
             "/resume" | "/sessions" => {
@@ -1624,6 +1683,29 @@ impl App {
                 }
                 self.overlay = Some(Overlay::Sessions { selected: 0 });
                 vec![Command::ListThreads]
+            }
+            "/fork" => {
+                let Some(thread) = &self.thread else {
+                    self.status = "no session yet · send a message first".into();
+                    return Vec::new();
+                };
+                if self.active_run.is_some() {
+                    self.status = "interrupt the current run before continuing in a copy".into();
+                    return Vec::new();
+                }
+                let back = match argument.as_str() {
+                    "" => Some(0),
+                    count => count.parse().ok(),
+                };
+                let Some(back) = back else {
+                    self.status = "usage: /fork [number of your messages to leave out]".into();
+                    return Vec::new();
+                };
+                self.status = "copying the session…".into();
+                vec![Command::Fork {
+                    thread_id: thread.id.clone(),
+                    back,
+                }]
             }
             "/rename" => {
                 if rest.is_empty() {
@@ -1747,6 +1829,24 @@ impl App {
                 }
             }
             "/resolve" => self.run_resolve_slash(rest),
+            "/image" => {
+                if rest.is_empty() {
+                    self.status = "usage: /image <path>".into();
+                } else if self.active_run.is_some() {
+                    self.status = "wait for the agent to finish before attaching a picture".into();
+                } else {
+                    let path = crate::image::typed_path(rest);
+                    match crate::image::image_part(&path) {
+                        Ok(image) => {
+                            self.images.push(image);
+                            let count = self.images.len();
+                            self.status = format!("attached to your next message · {count} in all");
+                        }
+                        Err(error) => self.transcript.push(Entry::Error(error)),
+                    }
+                }
+                Vec::new()
+            }
             "/export" => {
                 self.export_transcript(rest);
                 Vec::new()
@@ -2185,9 +2285,8 @@ impl App {
 
     fn push_user_input(&mut self, input: &Value) {
         let text = match input {
-            Value::String(text) => text.clone(),
             Value::Null => return,
-            other => other.to_string(),
+            input => input_text(input),
         };
         if text == COMPACT_PROMPT {
             return;
@@ -2573,10 +2672,24 @@ pub fn content_text(content: &Value) -> String {
         Value::String(text) => text.clone(),
         Value::Array(parts) => parts
             .iter()
-            .filter_map(|part| part["text"].as_str().or_else(|| part.as_str()))
+            .filter_map(|part| match part["type"].as_str() {
+                Some("image") => Some("[image]"),
+                _ => part["text"].as_str().or_else(|| part.as_str()),
+            })
             .collect::<Vec<_>>()
             .join("\n"),
         Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// The input of a run as people read it: a prompt, with `[image]` for pictures, or JSON.
+pub fn input_text(input: &Value) -> String {
+    match input {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) if parts.iter().all(|part| part["type"].is_string()) => {
+            content_text(input)
+        }
         other => other.to_string(),
     }
 }

@@ -461,20 +461,54 @@ pub(crate) fn normalize_definition_snapshot(mut value: Value) -> Result<Value> {
 }
 
 /// All current-Run reads and writes are projected within the caller's single database snapshot.
+/// The condition of the index `runs_open`, which only a query with the same condition can use.
+const OPEN_RUN: &str = "json_extract(r.data,'$.status') NOT IN ('success','completed','failed','canceled','cancelled','tripwire')";
+/// Lists the runs that have not ended.
+pub(crate) const OPEN_RUNS_V25_DDL: &str = "CREATE INDEX runs_open ON runs(id) WHERE json_extract(data,'$.status') NOT IN ('success','completed','failed','canceled','cancelled','tripwire')";
+
+/// Whether a run that has not ended belongs to one of `threads`, a condition on `r.thread_id` with
+/// one parameter.
+pub(crate) async fn has_open_run(
+    db: &mut sqlx::SqliteConnection,
+    threads: &str,
+    bound: &str,
+) -> Result<bool> {
+    let query = format!(
+        "SELECT EXISTS(SELECT 1 FROM runs r INDEXED BY runs_open WHERE {OPEN_RUN} AND {threads})"
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .bind(bound)
+        .fetch_one(db)
+        .await?)
+}
+/// The threads that a listing covers, as a condition on `r.thread_id` with `?1` for the thread and
+/// `?2` for the resource. Each case is spelled out, so that SQLite can use its index.
+fn listed_threads(thread: bool, resource: bool) -> &'static str {
+    match (thread, resource) {
+        (true, true) => {
+            "r.thread_id=?1 AND r.thread_id IN (SELECT id FROM threads WHERE json_extract(data,'$.resource_id')=?2)"
+        }
+        (true, false) => "r.thread_id=?1 AND ?2 IS NULL",
+        (false, true) => {
+            "?1 IS NULL AND r.thread_id IN (SELECT id FROM threads WHERE json_extract(data,'$.resource_id')=?2)"
+        }
+        (false, false) => "?1 IS NULL AND ?2 IS NULL",
+    }
+}
 pub(crate) async fn project_run(db: &mut sqlx::SqliteConnection, run: &mut Run) -> Result<()> {
     crate::suspension::project_run_suspensions(db, run).await?;
-    if run.target.kind == TargetKind::Agent {
-        run.finish_reason = match run.status {
-            RunStatus::Suspended => Some(crate::FinishReason::Suspended),
-            RunStatus::Tripwire => Some(crate::FinishReason::Tripwire),
-            RunStatus::Failed => Some(crate::FinishReason::Error),
-            RunStatus::Success => run.finish_reason.take(),
-            _ => None,
-        };
-    } else {
-        run.finish_reason = None;
-    }
+    project_finish_reason(run);
     Ok(())
+}
+fn project_finish_reason(run: &mut Run) {
+    run.finish_reason = match run.status {
+        _ if run.target.kind != TargetKind::Agent => None,
+        RunStatus::Suspended => Some(crate::FinishReason::Suspended),
+        RunStatus::Tripwire => Some(crate::FinishReason::Tripwire),
+        RunStatus::Failed => Some(crate::FinishReason::Error),
+        RunStatus::Success => run.finish_reason.take(),
+        _ => None,
+    };
 }
 pub(crate) fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
     Ok(serde_json::from_str(value)?)
@@ -555,10 +589,37 @@ fn register_sqlite_extensions() {
 /// A caller canceled in the middle of BEGIN must not hand an open transaction to the next one. SQLx
 /// rolls such a transaction back; as a second line of defense, a connection that still reports one
 /// when it returns to the pool is closed instead of reused.
-fn sqlite_pool_options() -> SqlitePoolOptions {
+///
+/// Statements keep the plan they were prepared with. By default SQLite prepares many of them again
+/// whenever a parameter gets a new value, which took a fifth of the time spent in the database.
+fn sqlite_pool_options(queues: Arc<crate::queues::QueueChanges>) -> SqlitePoolOptions {
     register_sqlite_extensions();
     SqlitePoolOptions::new()
-        .max_connections(4)
+        .max_connections(3)
+        // A connection to a local file does not go away between two uses, and asking it every time
+        // costs as much as a small query.
+        .test_before_acquire(false)
+        .after_connect(move |connection, _| {
+            let queues = queues.clone();
+            Box::pin(async move {
+                let mut handle = connection.lock_handle().await?;
+                handle.set_update_hook(move |change| queues.table_changed(change.table));
+                // SAFETY: the handle is locked, so the connection is open and not in use, and this
+                // option takes an int and an optional output pointer.
+                let code = unsafe {
+                    libsqlite3_sys::sqlite3_db_config(
+                        handle.as_raw_handle().as_ptr(),
+                        libsqlite3_sys::SQLITE_DBCONFIG_ENABLE_QPSG,
+                        1 as std::os::raw::c_int,
+                        std::ptr::null_mut::<std::os::raw::c_int>(),
+                    )
+                };
+                if code != libsqlite3_sys::SQLITE_OK {
+                    tracing::warn!(code, "cannot keep SQLite from preparing statements again");
+                }
+                Ok(())
+            })
+        })
         .after_release(|connection, _| {
             Box::pin(async move {
                 if !connection.is_in_transaction() {
@@ -572,7 +633,11 @@ fn sqlite_pool_options() -> SqlitePoolOptions {
 }
 
 pub(crate) struct Inner {
+    /// For reading. Single statements may write through it as well.
     pub(crate) pool: sqlx::SqlitePool,
+    /// What background workers have to do, and the one connection for every write transaction; see
+    /// [`Runtime::begin_write`].
+    pub(crate) queues: crate::queues::Queues,
     pub(crate) delegation_transport:
         std::sync::RwLock<Option<Arc<dyn crate::delegation::DelegationTransport>>>,
     pub(crate) registry: Registry,
@@ -868,12 +933,23 @@ impl Runtime {
         let registry = registry.unwrap_or_default();
         let workspace_files = crate::workspace_files::WorkspaceFiles::open(path)?;
         let path = workspace_files.path.clone();
+        registry.prepare_in_background();
         let options = SqliteConnectOptions::new()
             .filename(&path)
             .create_if_missing(false)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            // Clears freed space in pages that are written anyway, so that deleting a thread does
+            // not leave pieces of its earlier states behind.
+            .pragma("secure_delete", "FAST")
             .foreign_keys(true);
-        let pool = sqlite_pool_options().connect_with(options).await?;
+        let queues = Arc::new(crate::queues::QueueChanges::default());
+        let pool = sqlite_pool_options(queues.clone())
+            .connect_with(options.clone())
+            .await?;
+        // A commit makes the page caches of all other connections stale, so writes stay on one.
+        let writer = sqlite_pool_options(queues.clone())
+            .max_connections(1)
+            .connect_lazy_with(options);
         workspace_files.check()?;
         crate::migration::migrate(&pool, &path, &registry).await?;
         workspace_files.check()?;
@@ -899,6 +975,10 @@ impl Runtime {
         let runtime = Self {
             inner: Arc::new(Inner {
                 pool,
+                queues: crate::queues::Queues {
+                    changes: queues,
+                    writer,
+                },
                 delegation_transport: std::sync::RwLock::new(None),
                 registry,
                 models: std::sync::RwLock::new(std::collections::HashMap::new()),
@@ -929,7 +1009,7 @@ impl Runtime {
         runtime.apply_recovered_stops().await?;
         // The recovery scan must include previews; catalog filtering must not change background execution.
         let active_run_ids: Vec<crate::RunId> = sqlx::query_scalar(
-            "SELECT id FROM runs WHERE json_extract(data,'$.status') IN ('waiting','running') ORDER BY rowid",
+            "SELECT id FROM runs INDEXED BY runs_open WHERE json_extract(data,'$.status') NOT IN ('success','completed','failed','canceled','cancelled','tripwire') AND json_extract(data,'$.status') IN ('waiting','running') ORDER BY rowid",
         )
         .fetch_all(&runtime.inner.pool)
         .await?;
@@ -947,11 +1027,7 @@ impl Runtime {
         Ok(runtime)
     }
     async fn sync_registered_definitions(&self) -> Result<()> {
-        let mut tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let mut tx = self.begin_write().await?;
         for (reference, model) in self.inner.registry.registered_models() {
             let descriptor = crate::agent::agent_model_snapshot(model);
             if let Some(row) =
@@ -1040,13 +1116,13 @@ impl Runtime {
         tx.commit().await?;
         Ok(())
     }
+    /// Starts a write transaction for a caller that already holds the gate.
+    pub(crate) async fn begin_write(&self) -> Result<Transaction<'static, Sqlite>> {
+        Ok(self.inner.queues.writer.begin_with(BEGIN_WRITE).await?)
+    }
     pub(crate) async fn write_tx(&self) -> Result<WriteTxn<'_>> {
         let guard = self.inner.gate.lock().await;
-        let tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let tx = self.begin_write().await?;
         Ok(WriteTxn {
             tx,
             _guard: guard,
@@ -1263,7 +1339,7 @@ impl Runtime {
             ));
         }
         let descriptor = crate::agent::agent_model_snapshot(&model);
-        let mut tx = self.inner.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.begin_write().await?;
         let stored: Option<String> =
             sqlx::query_scalar("SELECT descriptor FROM registered_models WHERE id=? AND version=?")
                 .bind(&reference.id)
@@ -1589,6 +1665,10 @@ impl Runtime {
     pub(crate) fn wake_scheduler(&self) {
         self.inner.sched.notify_one();
     }
+    /// Announces a commit that touched no run but `run`, whose observers need no query then.
+    pub(crate) fn wake_run(&self, run: &Run) {
+        notify_committed(self, &[(run.id.clone(), run.last_seq)], true);
+    }
     pub(crate) fn wake(&self) {
         let _ = self.inner.notify.send(());
         self.inner.hub.mark_dirty();
@@ -1609,6 +1689,24 @@ impl Runtime {
         sqlx::query("SELECT data FROM threads WHERE (? IS NULL OR COALESCE(json_extract(data,'$.archived'),0)=?) AND json_extract(data,'$.resource_id') NOT GLOB 'obsjob:*' AND NOT EXISTS (SELECT 1 FROM agent_previews p WHERE p.thread_id=threads.id) ORDER BY rowid")
             .bind(archived).bind(archived).fetch_all(&self.inner.pool).await?
             .iter().map(|row| decode(row.get(0))).collect()
+    }
+    /// The regular threads of one resource, often a user, filtered by archive state.
+    pub async fn list_threads_of(
+        &self,
+        resource_id: &str,
+        archived: Option<bool>,
+    ) -> Result<Vec<Thread>> {
+        sqlx::query("SELECT data FROM threads WHERE json_extract(data,'$.resource_id')=? AND (? IS NULL OR COALESCE(json_extract(data,'$.archived'),0)=?) AND json_extract(data,'$.resource_id') NOT GLOB 'obsjob:*' AND NOT EXISTS (SELECT 1 FROM agent_previews p WHERE p.thread_id=threads.id) ORDER BY rowid")
+            .bind(resource_id).bind(archived).bind(archived).fetch_all(&self.inner.pool).await?
+            .iter().map(|row| decode(row.get(0))).collect()
+    }
+    /// The resource, often a user, that the thread of a run belongs to.
+    pub async fn resource_of_run(&self, id: &crate::RunId) -> Result<String> {
+        sqlx::query_scalar("SELECT json_extract(t.data,'$.resource_id') FROM runs r JOIN threads t ON t.id=r.thread_id WHERE r.id=? AND json_extract(t.data,'$.resource_id') NOT GLOB 'obsjob:*'")
+            .bind(id)
+            .fetch_optional(&self.inner.pool)
+            .await?
+            .ok_or_else(|| Error::NotFound("run does not exist".into()))
     }
     /// Reads a thread exactly, including archived and preview threads, for recovery and scope checks.
     pub async fn get_thread(&self, id: &crate::ThreadId) -> Result<Thread> {
@@ -1668,16 +1766,22 @@ impl Runtime {
         Ok(thread)
     }
     pub async fn list_runs(&self, thread_id: Option<&crate::ThreadId>) -> Result<Vec<Run>> {
-        self.read_runs(thread_id, false).await
+        self.read_runs(thread_id, None, false).await
+    }
+    /// The runs on all threads of one resource, often a user, in the order they started.
+    pub async fn list_runs_of(&self, resource_id: &str) -> Result<Vec<Run>> {
+        self.read_runs(None, Some(resource_id), false).await
     }
     async fn read_runs(
         &self,
         thread_id: Option<&crate::ThreadId>,
+        resource_id: Option<&str>,
         include_previews: bool,
     ) -> Result<Vec<Run>> {
         let mut tx = self.inner.pool.begin().await?;
-        let rows = sqlx::query("SELECT data FROM runs WHERE (? IS NULL OR thread_id=?) AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.id=runs.thread_id AND json_extract(t.data,'$.resource_id') GLOB 'obsjob:*') AND (? OR ? IS NOT NULL OR NOT EXISTS (SELECT 1 FROM agent_previews p WHERE p.thread_id=runs.thread_id)) ORDER BY rowid")
-            .bind(thread_id).bind(thread_id).bind(include_previews).bind(thread_id)
+        let threads = listed_threads(thread_id.is_some(), resource_id.is_some());
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT r.data FROM runs r WHERE {threads} AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.id=r.thread_id AND json_extract(t.data,'$.resource_id') GLOB 'obsjob:*') AND (?3 OR ?1 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM agent_previews p WHERE p.thread_id=r.thread_id)) ORDER BY r.rowid")))
+            .bind(thread_id).bind(resource_id).bind(include_previews)
             .fetch_all(&mut *tx).await?;
         let mut runs = Vec::with_capacity(rows.len());
         for row in rows {
@@ -1695,8 +1799,9 @@ impl Runtime {
         resource_id: Option<&str>,
     ) -> Result<Vec<Run>> {
         let mut tx = self.inner.pool.begin().await?;
-        let rows = sqlx::query("SELECT r.data FROM runs r JOIN threads t ON t.id=r.thread_id WHERE (? IS NULL OR r.thread_id=?) AND (? IS NULL OR json_extract(t.data,'$.resource_id')=?) AND json_extract(t.data,'$.resource_id') NOT GLOB 'obsjob:*' ORDER BY r.rowid")
-            .bind(thread_id).bind(thread_id).bind(resource_id).bind(resource_id).fetch_all(&mut *tx).await?;
+        let threads = listed_threads(thread_id.is_some(), resource_id.is_some());
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT r.data FROM runs r INDEXED BY runs_open WHERE {OPEN_RUN} AND {threads} AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.id=r.thread_id AND json_extract(t.data,'$.resource_id') GLOB 'obsjob:*') ORDER BY r.rowid")))
+            .bind(thread_id).bind(resource_id).fetch_all(&mut *tx).await?;
         let mut runs = Vec::new();
         for row in rows {
             let mut run: Run = decode(row.get(0))?;
@@ -1787,31 +1892,25 @@ impl Runtime {
         })
     }
     pub async fn get_run(&self, run_id: &crate::RunId) -> Result<Run> {
-        let fast_row = sqlx::query("SELECT data FROM runs WHERE id=?")
+        Ok(self.get_run_and_stop(run_id).await?.0)
+    }
+    /// A run, and whether it is being stopped.
+    pub(crate) async fn get_run_and_stop(&self, run_id: &crate::RunId) -> Result<(Run, bool)> {
+        // Most runs wait for nothing, and one statement is enough to know that.
+        let row = sqlx::query(crate::suspension::RUN_AND_WHETHER_IT_WAITS)
             .bind(run_id)
             .fetch_optional(&self.inner.pool)
             .await?
             .ok_or_else(|| Error::NotFound("run does not exist".into()))?;
-        let mut run: Run = decode(fast_row.get(0))?;
-        if matches!(
-            run.status,
-            RunStatus::Success | RunStatus::Failed | RunStatus::Canceled | RunStatus::Tripwire
-        ) {
+        let mut run: Run = decode(row.get(0))?;
+        let stopping = row.get::<i64, _>(2) != 0;
+        if crate::delegation::terminal(&run.status) || row.get::<i64, _>(1) == 0 {
             run.suspended.clear();
             run.suspend_payload = None;
             run.unknown_calls.clear();
             run.pending_approvals.clear();
-            if run.target.kind == TargetKind::Agent {
-                run.finish_reason = match run.status {
-                    RunStatus::Tripwire => Some(crate::FinishReason::Tripwire),
-                    RunStatus::Failed => Some(crate::FinishReason::Error),
-                    RunStatus::Success => run.finish_reason.take(),
-                    _ => None,
-                };
-            } else {
-                run.finish_reason = None;
-            }
-            return Ok(run);
+            project_finish_reason(&mut run);
+            return Ok((run, stopping));
         }
         let mut tx = self.inner.pool.begin().await?;
         let row = sqlx::query("SELECT data FROM runs WHERE id=?")
@@ -1822,7 +1921,7 @@ impl Runtime {
         let mut run = decode(row.get(0))?;
         project_run(&mut tx, &mut run).await?;
         tx.commit().await?;
-        Ok(run)
+        Ok((run, stopping))
     }
     /// Queries persisted events after the exclusive cursor `after`; `limit` ranges from 1 to 1000.
     /// Queries a run's approval records, optionally filtered by status.
@@ -1852,6 +1951,19 @@ impl Runtime {
             })
             .collect())
     }
+    /// The status of a run and the number of its last event, without reading the rest of it.
+    async fn run_position(&self, run_id: &crate::RunId) -> Result<(RunStatus, u64)> {
+        let row = sqlx::query("SELECT data->'$.status',data->>'$.last_seq' FROM runs WHERE id=?")
+            .bind(run_id)
+            .fetch_optional(&self.inner.pool)
+            .await?
+            .ok_or_else(|| Error::NotFound("run does not exist".into()))?;
+        Ok((decode(row.get(0))?, row.get::<i64, _>(1) as u64))
+    }
+    /// The status of a run. Cheaper than [`Runtime::get_run`] for callers that need nothing else.
+    pub async fn run_status(&self, run_id: &crate::RunId) -> Result<RunStatus> {
+        Ok(self.run_position(run_id).await?.0)
+    }
     pub async fn events(&self, run_id: &crate::RunId, after: u64, limit: u32) -> Result<EventPage> {
         if after > i64::MAX as u64 {
             return Err(Error::Invalid("cursor out of range".into()));
@@ -1859,13 +1971,13 @@ impl Runtime {
         if !(1..=1000).contains(&limit) {
             return Err(Error::Invalid("limit must be between 1 and 1000".into()));
         }
-        let run = self.get_run(run_id).await?;
-        if after > run.last_seq {
+        let (status, last_seq) = self.run_position(run_id).await?;
+        if after > last_seq {
             return Err(Error::Invalid(
                 "cursor exceeds existing event sequence number".into(),
             ));
         }
-        let stale_attempts = if run.status == RunStatus::OutcomeUnknown {
+        let stale_attempts = if status == RunStatus::OutcomeUnknown {
             let marker_rows = sqlx::query(
                 "SELECT data FROM events WHERE run_id=? AND json_extract(data,'$.type')=?",
             )
@@ -1934,18 +2046,10 @@ impl Runtime {
         kind: crate::EventKind,
         data: Value,
     ) -> Result<()> {
-        let row = sqlx::query("SELECT data FROM runs WHERE id=?")
-            .bind(&run.id)
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or_else(|| Error::NotFound("run does not exist".into()))?;
-        let persisted: Run = decode(row.get(0))?;
-        if persisted.last_seq != run.last_seq {
-            return Err(Error::Conflict("run state was concurrently updated".into()));
-        }
         if kind == crate::EventKind::RuzaRunStatus {
             project_run(tx, run).await?;
         }
+        let previous_seq = run.last_seq as i64;
         run.last_seq += 1;
         run.updated_at = now();
         let mut data = data;
@@ -1973,11 +2077,24 @@ impl Runtime {
             from: from.into(),
             payload,
         };
-        sqlx::query("UPDATE runs SET data=? WHERE id=?")
-            .bind(encode(run)?)
-            .bind(&run.id)
-            .execute(&mut **tx)
-            .await?;
+        let updated =
+            sqlx::query("UPDATE runs SET data=? WHERE id=? AND json_extract(data,'$.last_seq')=?")
+                .bind(encode(run)?)
+                .bind(&run.id)
+                .bind(previous_seq)
+                .execute(&mut **tx)
+                .await?;
+        if updated.rows_affected() != 1 {
+            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?)")
+                .bind(&run.id)
+                .fetch_one(&mut **tx)
+                .await?;
+            return Err(if exists {
+                Error::Conflict("run state was concurrently updated".into())
+            } else {
+                Error::NotFound("run does not exist".into())
+            });
+        }
         sqlx::query("INSERT INTO events VALUES (?,?,?)")
             .bind(&run.id)
             .bind(run.last_seq as i64)
@@ -1989,6 +2106,7 @@ impl Runtime {
         } else if kind == crate::EventKind::RuzaRunStatus
             && crate::delegation::terminal(&run.status)
         {
+            crate::agent::activity::store_unfinished_in_tx(tx, run).await?;
             crate::channels::queue_reply_in_tx(tx, run).await?;
         }
         Ok(())
@@ -2784,7 +2902,7 @@ impl Runtime {
                 }
                 if let Some(inbox_id) = inbox_id {
                     // Reconcile legacy databases where run admission and inbox dispatch were separate commits.
-                    let mut tx = self.inner.pool.begin_with(BEGIN_WRITE).await?;
+                    let mut tx = self.begin_write().await?;
                     sqlx::query("UPDATE thread_inbox SET status='dispatched',run_id=? WHERE id=? AND status='queued'")
                         .bind(&saved.id).bind(inbox_id).execute(&mut *tx).await?;
                     tx.commit().await?;
@@ -3023,11 +3141,7 @@ impl Runtime {
                 });
                 continue;
             }
-            let mut tx = self
-                .inner
-                .pool
-                .begin_with(crate::runtime::BEGIN_WRITE)
-                .await?;
+            let mut tx = self.begin_write().await?;
             if task_id.is_some() || preview.is_some() || delegation.is_some() {
                 let time = now();
                 let thread = Thread {
@@ -3574,11 +3688,7 @@ impl Runtime {
         if !self.mark_started_unknown(&mut run).await? {
             if !run.unknown_calls.is_empty() {
                 run.status = RunStatus::OutcomeUnknown;
-                let mut tx = self
-                    .inner
-                    .pool
-                    .begin_with(crate::runtime::BEGIN_WRITE)
-                    .await?;
+                let mut tx = self.begin_write().await?;
                 Self::save(
                     &mut tx,
                     &mut run,
@@ -3669,11 +3779,7 @@ impl Runtime {
         if calls.is_empty() {
             return Ok(false);
         }
-        let mut tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let mut tx = self.begin_write().await?;
         for call in calls {
             let call_id: crate::CallId = call.get(0);
             let tool_id: String = call.get(1);
@@ -3739,7 +3845,7 @@ impl Runtime {
                         self.stop_processor(&mut run, error).await?;
                     } else {
                         // The first stop reason is already persisted; recovery must still wait for unknown effects and child calls to settle.
-                        let mut tx = self.inner.pool.begin_with(BEGIN_WRITE).await?;
+                        let mut tx = self.begin_write().await?;
                         Self::reconcile_stop(&mut tx, &mut run).await?;
                         tx.commit().await?;
                         self.wake();
@@ -3753,7 +3859,7 @@ impl Runtime {
         sqlx::query("UPDATE code_mode_calls SET status='outcome_unknown',updated_at=? WHERE status='started'")
             .bind(now()).execute(&self.inner.pool).await?;
         // Only scripts with durable approval history may replay their verified host journal.
-        let mut tx = self.inner.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.begin_write().await?;
         let recovered = sqlx::query("UPDATE calls SET status=CASE WHEN EXISTS(SELECT 1 FROM code_mode_calls cm WHERE cm.outer_call_id=calls.id AND cm.status='pending') THEN 'script_waiting' ELSE 'script_ready' END WHERE status='started' AND EXISTS(SELECT 1 FROM code_mode_executions e WHERE e.outer_call_id=calls.id) AND EXISTS(SELECT 1 FROM code_mode_calls cm JOIN approvals a ON json_extract(a.data,'$.call_id')=cm.id AND a.run_id=cm.run_id WHERE cm.outer_call_id=calls.id) AND NOT EXISTS(SELECT 1 FROM code_mode_calls cm WHERE cm.outer_call_id=calls.id AND cm.status IN ('started','outcome_unknown')) RETURNING id,run_id,status")
             .fetch_all(&mut *tx).await?;
         for row in recovered {
@@ -3779,11 +3885,7 @@ impl Runtime {
             let mut run = self.get_run(&row.get(0)).await?;
             self.mark_started_unknown(&mut run).await?;
         }
-        let mut tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let mut tx = self.begin_write().await?;
         let orphaned =
             sqlx::query("SELECT run_id,id FROM node_instances WHERE kind=? AND status=?")
                 .bind(encode(&crate::NodeKind::Agent)?)
@@ -3822,11 +3924,11 @@ impl Runtime {
         let rows = sqlx::query(
             "SELECT a.node_instance_id,a.run_id,a.attempt_id,a.message_id,
                     CASE
-                      WHEN json_extract(s.snapshot,'$.format_version')=3
+                      WHEN json_extract(s.snapshot,'$.format_version') IN (3,4)
                        AND json_extract(s.snapshot,'$.guardrail.phase.kind')='reviewing'
                        AND json_extract(s.snapshot,'$.guardrail.phase.data.message_id')=a.message_id
                       THEN 1
-                      WHEN json_extract(s.snapshot,'$.format_version')=3
+                      WHEN json_extract(s.snapshot,'$.format_version') IN (3,4)
                        AND json_extract(s.snapshot,'$.guardrail.phase.kind')='stopped'
                        AND EXISTS(SELECT 1 FROM run_controls c WHERE c.run_id=a.run_id)
                        AND EXISTS(SELECT 1 FROM events e WHERE e.run_id=a.run_id
@@ -3855,7 +3957,7 @@ impl Runtime {
             ));
         }
 
-        let mut tx = self.inner.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.begin_write().await?;
         for (run_id, attempts) in by_run {
             let Some(row) = sqlx::query("SELECT data FROM runs WHERE id=?")
                 .bind(&run_id)
@@ -3985,7 +4087,7 @@ impl Runtime {
             // this run dirty. Its new driver can now claim the durable checkpoint.
             if run.status == RunStatus::OutcomeUnknown && run.unknown_calls.is_empty() {
                 let seq = run.last_seq;
-                let mut tx = self.inner.pool.begin_with(BEGIN_WRITE).await?;
+                let mut tx = self.begin_write().await?;
                 Self::activate_ready_script_in_tx(&mut tx, &mut run).await?;
                 tx.commit().await?;
                 if run.last_seq != seq {
@@ -3999,11 +4101,7 @@ impl Runtime {
                 .is_some_and(|error| error.code == crate::ErrorCode::DefinitionOrStateConflict)
             {
                 run.error = None;
-                let mut tx = self
-                    .inner
-                    .pool
-                    .begin_with(crate::runtime::BEGIN_WRITE)
-                    .await?;
+                let mut tx = self.begin_write().await?;
                 let status = run.status.clone();
                 let output = run.output.clone();
                 Self::save(
@@ -4766,7 +4864,7 @@ impl Runtime {
 
     /// Persist the stop reason first, then reconcile unknown effects; both recovery and draining keep the Tripwire reason.
     async fn stop_processor(&self, run: &mut Run, error: ErrorBody) -> Result<()> {
-        let mut tx = self.inner.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.begin_write().await?;
         let inserted = sqlx::query("INSERT OR IGNORE INTO run_controls(run_id,stop_kind,error,requested_at) VALUES (?,?,?,?)")
             .bind(&run.id).bind(encode(&crate::StopKind::Tripwire)?)
             .bind(encode(&error)?).bind(now()).execute(&mut *tx).await?;
@@ -4783,7 +4881,7 @@ impl Runtime {
         crate::suspension::cancel_pending_raw(&mut tx, run).await?;
         tx.commit().await?;
         self.mark_started_unknown(run).await?;
-        let mut tx = self.inner.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.begin_write().await?;
         if run.target.kind == TargetKind::Agent {
             sqlx::query("UPDATE node_instances SET status=?,error=?,revision=revision+1,updated_at=? WHERE run_id=? AND kind=? AND status!=?")
                 .bind(encode(&crate::NodeStatus::Failed)?).bind(encode(&error)?).bind(now())
@@ -4811,11 +4909,7 @@ impl Runtime {
         run.finish_reason = Some(crate::FinishReason::Error);
         run.error = Some(error.clone());
         run.pending_approvals.clear();
-        let mut tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let mut tx = self.begin_write().await?;
         if run.target.kind == TargetKind::Agent {
             sqlx::query("UPDATE node_instances SET status=?,error=?,revision=revision+1,updated_at=? WHERE run_id=? AND node_path=? AND iteration_path=? AND kind=?")
                 .bind(encode(&crate::NodeStatus::Failed)?).bind(encode(&error)?).bind(now()).bind(&run.id).bind(encode(&vec!["root"])?).bind("[]").bind(encode(&crate::NodeKind::Agent)?).execute(&mut *tx).await?;
@@ -4897,7 +4991,7 @@ impl Runtime {
         if self.inner.shutdown.is_cancelled() {
             return Err(Error::ShuttingDown);
         }
-        let mut tx = self.inner.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.begin_write().await?;
         if sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM code_mode_calls WHERE id=? AND run_id=?",
         )
@@ -5312,11 +5406,7 @@ impl Runtime {
             }
             .into(),
         };
-        let mut tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let mut tx = self.begin_write().await?;
         Self::save(
             &mut tx,
             &mut run,
@@ -5345,11 +5435,7 @@ impl Runtime {
         ) {
             return Err(Error::Conflict("current run cannot be cancelled".into()));
         }
-        let mut tx = self
-            .inner
-            .pool
-            .begin_with(crate::runtime::BEGIN_WRITE)
-            .await?;
+        let mut tx = self.begin_write().await?;
         let requested_at = now();
         let inserted = sqlx::query("INSERT OR IGNORE INTO run_controls(run_id,stop_kind,error,requested_at) VALUES (?, ?, NULL, ?)").bind(run_id).bind(encode(&crate::StopKind::Canceled)?).bind(&requested_at).execute(&mut *tx).await?;
         if inserted.rows_affected() == 1 {
@@ -5655,7 +5741,7 @@ impl Runtime {
             return Err(Error::ShuttingDown);
         }
         {
-            let mut tx = self.inner.pool.begin_with(BEGIN_WRITE).await?;
+            let mut tx = self.begin_write().await?;
             if let Some(replayed) = self
                 .code_mode_resolution_replay(&mut tx, run_id, call_id, &resolution)
                 .await?
@@ -5747,11 +5833,7 @@ impl Runtime {
         }
         match resolution {
             Resolution::Failed { error } => {
-                let mut tx = self
-                    .inner
-                    .pool
-                    .begin_with(crate::runtime::BEGIN_WRITE)
-                    .await?;
+                let mut tx = self.begin_write().await?;
                 sqlx::query("UPDATE calls SET status='failed' WHERE id=?")
                     .bind(call_id)
                     .execute(&mut *tx)
@@ -5802,11 +5884,7 @@ impl Runtime {
             Resolution::Completed { output } => {
                 self.validate_resolved_output(run_id, &tool_id, &version, ending, &output)
                     .await?;
-                let mut tx = self
-                    .inner
-                    .pool
-                    .begin_with(crate::runtime::BEGIN_WRITE)
-                    .await?;
+                let mut tx = self.begin_write().await?;
                 sqlx::query("UPDATE calls SET status='completed',output=? WHERE id=?")
                     .bind(encode(&output)?)
                     .bind(call_id)
@@ -6184,7 +6262,7 @@ mod compatibility_tests {
             {
                 let _guard = runtime.inner.gate.lock().await;
                 let mut run = runtime.get_run(&created.id).await.unwrap();
-                let mut tx = runtime.inner.pool.begin_with(BEGIN_WRITE).await.unwrap();
+                let mut tx = runtime.begin_write().await.unwrap();
                 Runtime::record_guardrail_stop_in_tx(&mut tx, &mut run, "rolled-back", failed)
                     .await
                     .unwrap();
@@ -6202,7 +6280,7 @@ mod compatibility_tests {
             {
                 let _guard = runtime.inner.gate.lock().await;
                 let mut run = runtime.get_run(&created.id).await.unwrap();
-                let mut tx = runtime.inner.pool.begin_with(BEGIN_WRITE).await.unwrap();
+                let mut tx = runtime.begin_write().await.unwrap();
                 Runtime::record_guardrail_stop_in_tx(&mut tx, &mut run, "first-review", failed)
                     .await
                     .unwrap();
@@ -6344,7 +6422,7 @@ mod compatibility_tests {
         {
             let _guard = runtime.inner.gate.lock().await;
             let mut run = runtime.get_run(&parent.id).await.unwrap();
-            let mut tx = runtime.inner.pool.begin_with(BEGIN_WRITE).await.unwrap();
+            let mut tx = runtime.begin_write().await.unwrap();
             Runtime::record_guardrail_stop_in_tx(&mut tx, &mut run, "review-failed", true)
                 .await
                 .unwrap();
@@ -6627,7 +6705,7 @@ mod sqlite_pool_tests {
         let options = SqliteConnectOptions::new()
             .filename(dir.path().join("cancel.db"))
             .create_if_missing(true);
-        let pool = sqlite_pool_options()
+        let pool = sqlite_pool_options(Default::default())
             .max_connections(1)
             .connect_with(options.clone().busy_timeout(Duration::from_secs(10)))
             .await
@@ -6675,7 +6753,7 @@ mod sqlite_pool_tests {
 
     #[tokio::test]
     async fn normal_commit_and_deferred_drop_rollback_reuse_the_same_connection() {
-        let pool = sqlite_pool_options()
+        let pool = sqlite_pool_options(Default::default())
             .max_connections(1)
             .connect("sqlite::memory:")
             .await

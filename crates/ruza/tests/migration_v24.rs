@@ -40,6 +40,8 @@ async fn version_23_gains_the_channel_tables_and_a_damaged_24_is_refused() {
     run(
         &path,
         &[
+            "DROP TABLE agent_messages",
+            "DROP INDEX runs_open",
             "DROP TABLE channel_deliveries",
             "DROP TABLE channel_threads",
             "PRAGMA user_version=23",
@@ -56,7 +58,7 @@ async fn version_23_gains_the_channel_tables_and_a_damaged_24_is_refused() {
         .fetch_one(&upgraded)
         .await
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
     upgraded.close().await;
     let backups = std::fs::read_dir(dir.path())
         .unwrap()

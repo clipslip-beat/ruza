@@ -163,6 +163,7 @@ async fn scripted_agent_runs_through_http_and_waits_for_approval() {
             input_processors: vec![],
             output_processors: vec![],
             delegates: vec![],
+            delegate_descriptions: Default::default(),
             max_concurrent_tools: 8,
             tool_result_processors: vec![],
             llm_response_processors: vec![],

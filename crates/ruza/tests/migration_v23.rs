@@ -78,6 +78,8 @@ async fn upgrade_converts_stored_embeddings_and_searches_as_before() {
         "UPDATE retrieval_chunks SET embedding='[0.8,0.6]' WHERE source_id='cats'",
         "UPDATE retrieval_chunks SET embedding='[0.0,1.0]' WHERE source_id='dogs'",
         "INSERT INTO message_embeddings VALUES('message','test/axes','1','[0.1,-2.5e-1]')",
+        "DROP TABLE agent_messages",
+        "DROP INDEX runs_open",
         "DROP TABLE channel_deliveries",
         "DROP TABLE channel_threads",
         "DROP TABLE model_replies",
@@ -108,7 +110,7 @@ async fn upgrade_converts_stored_embeddings_and_searches_as_before() {
         .fetch_one(&upgraded)
         .await
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
     let replies: i64 = sqlx::query_scalar("SELECT count(*) FROM model_replies")
         .fetch_one(&upgraded)
         .await

@@ -103,6 +103,7 @@ pub mod config;
 pub mod context;
 mod definitions;
 pub mod delegation;
+mod deletion;
 mod digest;
 pub mod error_codes;
 pub mod eval;
@@ -121,6 +122,7 @@ pub mod observability;
 pub mod options;
 pub mod processors;
 pub mod progress;
+mod queues;
 mod registry;
 pub mod retrieval;
 mod run_query;
@@ -128,6 +130,7 @@ mod runtime;
 mod schema;
 pub mod suspension;
 pub mod tool_search;
+mod transfer;
 mod usage;
 #[cfg(feature = "wasm")]
 pub mod wasm_tools;
@@ -164,6 +167,7 @@ pub use suspension::{
     ToolSuspensionStatus,
 };
 pub use tool_search::ToolSearch;
+pub use transfer::{ExportedRun, ThreadExport};
 pub use usage::{ModelUsage, RunUsage, RunUsageEntry, UsageTotals};
 pub use workflow::{RetryPolicy, TypedChain, TypedStep, Workflow, WorkflowNode};
 pub use workflow::{StepContext, WorkflowState, WorkflowStateDefinition};

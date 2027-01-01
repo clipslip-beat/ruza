@@ -19,7 +19,7 @@ mod scaffold;
 mod serve;
 
 use clap::{Args, Parser, Subcommand};
-use ruza_client::{ApiClient, ConnectionConfig, ErrorBody, Resolution, ThreadPatch};
+use ruza_client::{ApiClient, ConnectionConfig, ErrorBody, Resolution, Run, ThreadPatch};
 use ruza_tools::{ApprovalPolicy, Workspace};
 use ruza_tui::app::StartMode;
 use serde::Serialize;
@@ -116,6 +116,12 @@ struct SessionArgs {
     /// Let sandboxed commands use the network.
     #[arg(long)]
     network: bool,
+    /// The JSON Schema of replies, once read from its file.
+    #[arg(skip)]
+    output_schema: Option<serde_json::Value>,
+    /// The program ends after one answer, so a title would be asked for and then thrown away.
+    #[arg(skip)]
+    one_shot: bool,
 }
 
 impl SessionArgs {
@@ -146,6 +152,8 @@ impl SessionArgs {
             agent: child.agent.clone().or_else(|| self.agent.clone()),
             sandbox: child.sandbox.clone().or_else(|| self.sandbox.clone()),
             network: self.network || child.network,
+            output_schema: None,
+            one_shot: false,
         }
     }
 }
@@ -177,6 +185,16 @@ enum Command {
         /// Continue this session instead of starting a new one.
         #[arg(long = "session")]
         session_id: Option<String>,
+        /// Reply with JSON that fits the JSON Schema in this file, and print nothing else on
+        /// standard output. Its root has to describe an object.
+        #[arg(long, value_name = "FILE")]
+        output_schema: Option<PathBuf>,
+        /// Attach a picture (PNG, JPEG, GIF or WebP) for models that read them; repeatable.
+        #[arg(long = "image", short = 'i', value_name = "FILE")]
+        images: Vec<PathBuf>,
+        /// Leave that session as it is, and continue a copy of it.
+        #[arg(long, requires = "session_id")]
+        fork: bool,
         /// Cancel the run and fail if it does not complete within this many seconds.
         #[arg(long = "timeout", value_name = "SECS")]
         timeout_secs: Option<u64>,
@@ -386,6 +404,37 @@ enum SessionsCommand {
         #[arg(long)]
         unarchive: bool,
     },
+    /// Copy a session, to go on in another way and keep the original.
+    Fork {
+        #[command(flatten)]
+        session: SessionArgs,
+        /// Session ID, as printed by `ruza sessions`.
+        id: String,
+    },
+    /// Write a session to standard output, to go on with it on another machine.
+    Export {
+        #[command(flatten)]
+        session: SessionArgs,
+        /// Session ID, as printed by `ruza sessions`.
+        id: String,
+    },
+    /// Take over a session that `ruza sessions export` wrote, or what is new in it.
+    Import {
+        #[command(flatten)]
+        session: SessionArgs,
+        /// The file, or `-` for standard input.
+        file: PathBuf,
+    },
+    /// Delete a session for good, with its messages, runs and undo copies. Cancels what still runs.
+    Delete {
+        #[command(flatten)]
+        session: SessionArgs,
+        /// Session ID, as printed by `ruza sessions`.
+        id: String,
+        /// Do not ask for confirmation.
+        #[arg(long, short)]
+        yes: bool,
+    },
 }
 
 #[tokio::main]
@@ -402,6 +451,9 @@ async fn main() -> ExitCode {
             session,
             json,
             session_id,
+            output_schema,
+            images,
+            fork,
             timeout_secs,
             max_cost,
             prompt,
@@ -409,15 +461,43 @@ async fn main() -> ExitCode {
             if timeout_secs == Some(0) {
                 return fail("--timeout must be greater than zero");
             }
-            let merged = base_session.merge(&session);
-            return match exec_prompt(prompt) {
+            let mut merged = base_session.merge(&session);
+            merged.one_shot = true;
+            if let Some(path) = &output_schema {
+                match read_output_schema(path) {
+                    Ok(schema) => merged.output_schema = Some(schema),
+                    Err(error) => return fail(&error),
+                }
+            }
+            let images: Result<Vec<_>, _> = images
+                .iter()
+                .map(|path| ruza_tui::image::image_part(path))
+                .collect();
+            let input = images.and_then(|images| {
+                let (text, stdin_consumed) = exec_prompt(prompt)?;
+                let commands = prompt_commands(&merged);
+                let text = ruza_tui::commands::expand(&commands, &text).unwrap_or(text);
+                Ok((ruza_tui::image::prompt(text, images), stdin_consumed))
+            });
+            return match input {
                 Ok((prompt, stdin_consumed)) => match connect(&merged).await {
                     Ok(connection) => {
+                        let mut thread_id = session_id;
+                        if let Some(id) = thread_id.as_mut().filter(|_| fork) {
+                            match connection.client.fork_thread(id, None).await {
+                                Ok(copy) => *id = copy.id,
+                                Err(error) => {
+                                    connection.close().await;
+                                    return fail(&format!("cannot fork session {id}: {error}"));
+                                }
+                            }
+                        }
                         let options = exec::ExecOptions {
                             prompt,
                             agent: merged.agent.clone(),
                             json,
-                            thread_id: session_id,
+                            structured: output_schema.is_some(),
+                            thread_id,
                             context_window: connection.context_window.clone(),
                             notices: connection.notices.clone(),
                             timeout: timeout_secs.map(Duration::from_secs),
@@ -527,7 +607,8 @@ fn init_logging() {
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
                 .with_filter(filter_fn(|metadata| {
-                    metadata.target() == "ruza_server" && *metadata.level() <= tracing::Level::INFO
+                    matches!(metadata.target(), "ruza_server" | "ruza::feishu")
+                        && *metadata.level() <= tracing::Level::INFO
                 })),
         )
         .init();
@@ -549,6 +630,28 @@ fn parse_max_cost(text: &str) -> Result<u64, String> {
 }
 
 /// Returns `(prompt_text, stdin_was_consumed)`.
+fn read_output_schema(path: &Path) -> Result<serde_json::Value, String> {
+    let shown = path.display();
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("cannot read {shown}: {error}"))?;
+    let schema: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("{shown} is not JSON: {error}"))?;
+    if schema["type"] != "object" {
+        return Err(format!(
+            "the schema in {shown} has to describe an object: {{\"type\": \"object\", …}}"
+        ));
+    }
+    Ok(schema)
+}
+
+/// Prompts that are slash commands: of the project first, and then of the user.
+fn prompt_commands(args: &SessionArgs) -> Vec<ruza_tui::commands::PromptCommand> {
+    let project = args.workspace.clone().unwrap_or_else(|| ".".into());
+    let mut roots = vec![project.join(".ruza").join("commands")];
+    roots.extend(config::home().ok().map(|home| home.join("commands")));
+    ruza_tui::commands::discover(&roots)
+}
+
 fn exec_prompt(words: Vec<String>) -> Result<(String, bool), String> {
     let joined = words.join(" ");
     if !joined.trim().is_empty() && joined != "-" {
@@ -665,6 +768,12 @@ async fn connect_with_options(args: &SessionArgs, enable_mcp: bool) -> Result<Co
     if (args.code_mode || args.code_mode_wasm.is_some()) && args.server.is_some() {
         return Err(
             "--code-mode configures a local agent; enable it on the remote server instead".into(),
+        );
+    }
+    if args.output_schema.is_some() && args.server.is_some() {
+        return Err(
+            "--output-schema shapes the replies of a local agent; define it on the server instead"
+                .into(),
         );
     }
     if let Some(server) = &args.server {
@@ -827,7 +936,8 @@ async fn connect_with_options(args: &SessionArgs, enable_mcp: bool) -> Result<Co
         context_tokens: config.context_tokens,
         compact_at_tokens: config.compact_at_tokens,
         fallback_models: config.fallback_models.clone(),
-        titles: config.titles.unwrap_or(true),
+        titles: !args.one_shot && config.titles.unwrap_or(true),
+        output_schema: args.output_schema.clone(),
     };
     let mut registry = ruza::Registry::new();
     let empty_mcp = BTreeMap::new();
@@ -902,6 +1012,16 @@ async fn connect_with_options(args: &SessionArgs, enable_mcp: bool) -> Result<Co
     })
 }
 
+fn print_thread(thread: &ruza_client::Thread, json: bool) -> Result<(), String> {
+    if json {
+        let rendered = serde_json::to_string_pretty(thread).map_err(|error| error.to_string())?;
+        println!("{rendered}");
+    } else {
+        println!("{}  {}", thread.id, thread.title);
+    }
+    Ok(())
+}
+
 /// Connects to `--server` when given, or opens an instant keyless admin server on the project
 /// database without requiring a configured model, API key or MCP connection.
 async fn connect_admin(args: &SessionArgs) -> Result<Connection, String> {
@@ -969,6 +1089,7 @@ async fn interactive(
         context_window: connection.context_window.clone(),
         compact_at_chars: connection.compact_at_chars,
         undo: connection.undo.clone(),
+        commands: prompt_commands(&args),
         notices: connection.notices.clone(),
     };
     let result = ruza_tui::run(connection.client.clone(), options).await;
@@ -1003,14 +1124,7 @@ async fn handle_sessions(
                 .await;
             connection.close().await;
             let updated = result.map_err(|error| format!("cannot rename session {id}: {error}"))?;
-            if json {
-                let rendered =
-                    serde_json::to_string_pretty(&updated).map_err(|error| error.to_string())?;
-                println!("{rendered}");
-            } else {
-                println!("{}  {}", updated.id, updated.title);
-            }
-            Ok(())
+            print_thread(&updated, json)
         }
         Some(SessionsCommand::Archive {
             session,
@@ -1048,7 +1162,132 @@ async fn handle_sessions(
             }
             Ok(())
         }
+        Some(SessionsCommand::Fork { session, id }) => {
+            let connection = connect_admin(&args.merge(&session)).await?;
+            let result = connection.client.fork_thread(&id, None).await;
+            connection.close().await;
+            let thread = result.map_err(|error| format!("cannot fork session {id}: {error}"))?;
+            print_thread(&thread, json)
+        }
+        Some(SessionsCommand::Export { session, id }) => {
+            let connection = connect_admin(&args.merge(&session)).await?;
+            let result = connection.client.export_thread(&id).await;
+            connection.close().await;
+            let export = result.map_err(|error| format!("cannot export session {id}: {error}"))?;
+            println!("{export}");
+            Ok(())
+        }
+        Some(SessionsCommand::Import { session, file }) => {
+            let read = if file == Path::new("-") {
+                std::io::read_to_string(std::io::stdin())
+            } else {
+                std::fs::read_to_string(&file)
+            };
+            let export =
+                read.map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+            let export: serde_json::Value = serde_json::from_str(&export)
+                .map_err(|error| format!("{} holds no session: {error}", file.display()))?;
+            let left_out: Vec<String> =
+                serde_json::from_value(export["documents_left_out"].clone()).unwrap_or_default();
+            let connection = connect_admin(&args.merge(&session)).await?;
+            let result = connection.client.import_thread(export, None).await;
+            connection.close().await;
+            let thread = result.map_err(|error| format!("cannot import the session: {error}"))?;
+            if !left_out.is_empty() {
+                eprintln!(
+                    "documents are not part of an export; add them again: {}",
+                    left_out.join(", ")
+                );
+            }
+            print_thread(&thread, json)
+        }
+        Some(SessionsCommand::Delete { session, id, yes }) => {
+            let merged = args.merge(&session);
+            let connection = connect_admin(&merged).await?;
+            let result = delete_session(&connection, &merged, &id, yes).await;
+            connection.close().await;
+            if result? {
+                if json {
+                    println!("{}", serde_json::json!({"id": id, "deleted": true}));
+                } else {
+                    println!("{id}  deleted");
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+/// Cancels what has not ended in a session and returns all its runs.
+async fn stop_runs(client: &ApiClient, thread: &str) -> Result<Vec<Run>, String> {
+    let failed = |error| format!("cannot stop the runs of session {thread}: {error}");
+    let ended = |run: &Run| {
+        matches!(
+            run.status.as_str(),
+            "success" | "failed" | "canceled" | "tripwire"
+        )
+    };
+    let mut runs = client.runs(Some(thread)).await.map_err(failed)?;
+    for run in runs.iter().filter(|run| !ended(run)) {
+        client.cancel(&run.id).await.map_err(failed)?;
+    }
+    for _ in 0..50 {
+        if runs.iter().all(ended) {
+            break;
+        }
+        runs = client.runs(Some(thread)).await.map_err(failed)?;
+        // Only a person can tell whether an interrupted command had an effect.
+        if let Some(run) = runs.iter().find(|run| !run.unknown_calls.is_empty()) {
+            return Err(format!(
+                "a command of session {thread} was interrupted and nobody knows whether it had an effect; \
+                 look at it with `ruza resolve {0}`, settle it with `ruza resolve {0} --failed --end`, \
+                 then delete the session",
+                run.id
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Ok(runs)
+}
+
+/// Returns false when the user thought better of it.
+async fn delete_session(
+    connection: &Connection,
+    args: &SessionArgs,
+    id: &str,
+    yes: bool,
+) -> Result<bool, String> {
+    let failed = |error| format!("cannot delete session {id}: {error}");
+    let thread = connection.client.thread(id).await.map_err(failed)?;
+    if !yes {
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            return Err("deleting a session cannot be undone; pass --yes to confirm".into());
+        }
+        eprint!("Delete \"{}\" for good? [y/N] ", thread.title);
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|error| format!("cannot read the answer: {error}"))?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            return Ok(false);
+        }
+    }
+    let runs = stop_runs(&connection.client, id).await?;
+    connection.client.delete_thread(id).await.map_err(failed)?;
+    if connection.local.is_some() {
+        let workspace = resolve_workspace(args)?;
+        let database = config::project_database(&config::home()?, workspace.root());
+        let copies = database.with_file_name("checkpoints");
+        if copies.is_dir() {
+            let copies = ruza_tools::Checkpoints::new(copies).map_err(|error| error.to_string())?;
+            for run in runs {
+                copies.forget(&run.id).map_err(|error| {
+                    format!("the session is deleted, but not its undo copies: {error}")
+                })?;
+            }
+        }
+    }
+    Ok(true)
 }
 
 async fn list_sessions(args: SessionArgs, archived: bool, json: bool) -> Result<(), String> {

@@ -159,7 +159,7 @@ async fn v20_upgrade_preserves_approval_journals_and_restorable_private_backup()
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            24
+            25
         );
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM code_mode_resolutions")

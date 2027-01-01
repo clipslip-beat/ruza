@@ -7,7 +7,7 @@ use super::{
     CustomOutcome, EvalScore, Scorer, ScorerInput, ScorerKind, ScorerOutcome,
     execute_custom_handler, judge_input_values, parse_judge_result,
 };
-use crate::runtime::{BEGIN_WRITE, IdKind, decode, encode, now, project_run, typed_id};
+use crate::runtime::{IdKind, decode, encode, now, project_run, typed_id};
 use crate::{
     DefinitionKind, Error, EventKind, Result, Run, RunStatus, Runtime, StartRun, Target,
     TargetKind, Thread,
@@ -537,29 +537,29 @@ fn ensure_watcher_started(runtime: &Runtime) -> Result<()> {
     }
     let weak = Arc::downgrade(&runtime.inner);
     let shutdown = runtime.inner.shutdown.clone();
-    let pool = runtime.inner.pool.clone();
+    let queues = runtime.inner.queues.clone();
     let mut commits = runtime.subscribe();
     if let Err(err) = runtime.spawn_tracked(async move {
         loop {
             if weak.strong_count() == 0 || shutdown.is_cancelled() {
                 break;
             }
-            let pending_runs: Vec<crate::RunId> = match pool.acquire().await {
-                Ok(mut db) => sqlx::query_scalar(
-                    "SELECT DISTINCT run_id FROM live_score_jobs WHERE status IN ('queued','running') ORDER BY created_at ASC LIMIT ?",
-                )
-                .bind(DISPATCH_BATCH)
-                .fetch_all(&mut *db)
+            let pending_runs = queues
+                .look(crate::queues::Queue::LiveScores, async |db: &mut sqlx::SqliteConnection| {
+                    let runs: Vec<crate::RunId> = sqlx::query_scalar(
+                        "SELECT DISTINCT run_id FROM live_score_jobs WHERE status IN ('queued','running') ORDER BY created_at ASC LIMIT ?",
+                    )
+                    .bind(DISPATCH_BATCH)
+                    .fetch_all(db)
+                    .await?;
+                    Ok((!runs.is_empty()).then_some(runs))
+                })
                 .await
                 .unwrap_or_else(|error| {
                     tracing::warn!(error = %error, "live score lookup failed");
-                    Vec::new()
-                }),
-                Err(error) => {
-                    tracing::warn!(error = %error, "live scoring cannot reach the database");
-                    Vec::new()
-                }
-            };
+                    None
+                })
+                .unwrap_or_default();
             let has_more = pending_runs.len() as i64 == DISPATCH_BATCH;
             for run_id in pending_runs {
                 if shutdown.is_cancelled() {
@@ -829,7 +829,7 @@ async fn claim_live_job(
     if runtime.inner.shutdown.is_cancelled() {
         return Ok(None);
     }
-    let mut tx = runtime.inner.pool.begin_with(BEGIN_WRITE).await?;
+    let mut tx = runtime.begin_write().await?;
     let row = sqlx::query(
         "SELECT status,judge_thread_id,judge_run_id,data FROM live_score_jobs WHERE run_id=? AND scorer_id=? AND scorer_version=?",
     )
@@ -895,7 +895,7 @@ async fn run_live_pipeline(
                 if runtime.inner.shutdown.is_cancelled() {
                     return Ok(false);
                 }
-                let mut tx = runtime.inner.pool.begin_with(BEGIN_WRITE).await?;
+                let mut tx = runtime.begin_write().await?;
                 let row = sqlx::query(
                     "SELECT status,data FROM live_score_jobs WHERE run_id=? AND scorer_id=? AND scorer_version=?",
                 )
@@ -1092,7 +1092,7 @@ async fn commit_unknown_job(
     if runtime.inner.shutdown.is_cancelled() {
         return Ok(());
     }
-    let mut tx = runtime.inner.pool.begin_with(BEGIN_WRITE).await?;
+    let mut tx = runtime.begin_write().await?;
     sqlx::query(
         "UPDATE live_score_jobs SET status='outcome_unknown',judge_run_id=?,updated_at=? WHERE run_id=? AND scorer_id=? AND scorer_version=? AND status IN ('queued','running')",
     )
@@ -1121,7 +1121,7 @@ async fn commit_terminal_job(
     if runtime.inner.shutdown.is_cancelled() {
         return Ok(());
     }
-    let mut tx = runtime.inner.pool.begin_with(BEGIN_WRITE).await?;
+    let mut tx = runtime.begin_write().await?;
     let row = sqlx::query(
         "SELECT status,data FROM live_score_jobs WHERE run_id=? AND scorer_id=? AND scorer_version=?",
     )
@@ -1229,7 +1229,7 @@ impl Runtime {
         if self.inner.shutdown.is_cancelled() {
             return Err(Error::ShuttingDown);
         }
-        let mut tx = self.inner.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.begin_write().await?;
         let run_row = sqlx::query("SELECT data FROM runs WHERE id=?")
             .bind(run_id)
             .fetch_optional(&mut *tx)

@@ -16,6 +16,9 @@ pub(crate) fn is_background_agent_workflow(id: &str) -> bool {
         })
 }
 
+/// Every request to the model carries the descriptions.
+const MAX_DELEGATE_DESCRIPTION_BYTES: usize = 4096;
+
 /// Agent model function names use stricter alias rules without changing Workflow binding semantics.
 pub(crate) fn validate_agent_delegates<'a>(
     delegates: &[crate::delegation::DelegateBinding],
@@ -147,6 +150,16 @@ type Handler =
     dyn Fn(ToolContext, Value) -> Pin<Box<dyn Future<Output = Result<Value>> + Send>> + Send + Sync;
 type InputValidator = dyn Fn(&Value) -> Result<()> + Send + Sync;
 type ModelOutputFormatter = dyn Fn(&Value) -> String + Send + Sync;
+
+/// Text goes to the model as it is, and other values as JSON. Quoted code is full of escapes, and a
+/// model that has to repeat a passage exactly gets it wrong.
+pub(crate) fn model_text(output: &Value) -> Result<String> {
+    match output {
+        Value::String(text) if !text.is_empty() => Ok(text.clone()),
+        other => crate::runtime::encode(other),
+    }
+}
+
 // This original description is part of existing versioned tool snapshots.
 #[cfg(feature = "code-mode")]
 const CODE_MODE_FROZEN_DESCRIPTION: &str = "Execute bounded JavaScript in a fresh isolated runtime with authorized read-only tools. State does not persist between invocations. Use await tools.call(name, args) and return a JSON value. Host calls are sequential, including calls inside Promise.all. No filesystem, network, modules, or ambient host access.";
@@ -173,6 +186,8 @@ pub(crate) struct Tool {
     input_validator: Arc<InputValidator>,
     request_context_validator: Option<Arc<jsonschema::Validator>>,
     pub(crate) model_output_formatter: Option<Arc<ModelOutputFormatter>>,
+    /// What the model reads if the host set no formatter.
+    pub(crate) model_text: fn(&Value) -> Result<String>,
 }
 impl Tool {
     /// Runs the tool. An error that a read-only tool returns is a known failure, because the tool
@@ -245,7 +260,7 @@ impl Tool {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| formatter(output)))
                 .map_err(|_| Error::Internal("tool model output formatter panicked".into()))
         } else {
-            crate::runtime::encode(output)
+            (self.model_text)(output)
         }
     }
     pub(crate) fn snapshot(&self) -> Result<Value> {
@@ -311,6 +326,7 @@ pub struct Registry {
     pub(crate) workflows: HashMap<String, Workflow>,
     pub(crate) agents: HashMap<String, crate::AgentDefinition>,
     tool_versions: HashMap<(String, String), Tool>,
+    generated_schemas: Vec<Arc<crate::schema::Generated>>,
     workflow_versions: HashMap<(String, String), Workflow>,
     agent_versions: HashMap<(String, String), crate::AgentDefinition>,
     explicit_current: std::collections::HashSet<(crate::DefinitionKind, String)>,
@@ -695,23 +711,13 @@ impl Registry {
         {
             return Err(Error::Conflict("tool version is already registered".into()));
         }
-        let input_check = Arc::new(crate::schema::compile(&definition.input_schema)?);
-        let output_check = Arc::new(crate::schema::compile(&definition.output_schema)?);
-        let typed_input_check = Arc::new(crate::schema::compile(&serde_json::to_value(
-            schemars::schema_for!(I),
-        )?)?);
-        let typed_output_check = Arc::new(crate::schema::compile(&serde_json::to_value(
-            schemars::schema_for!(O),
-        )?)?);
-        let validator_schema = input_check.clone();
-        let typed_validator_schema = typed_input_check.clone();
+        let input_check = crate::schema::ToolData::new::<I>(&definition.input_schema)?;
+        let output_check = crate::schema::ToolData::new::<O>(&definition.output_schema)?;
+        self.generated_schemas
+            .extend([input_check.generated(), output_check.generated()]);
+        let input_data = input_check.clone();
         let input_validator = move |input: &Value| -> Result<()> {
-            validator_schema
-                .validate(input)
-                .map_err(|_| Error::Invalid("tool data does not match type or schema".into()))?;
-            typed_validator_schema
-                .validate(input)
-                .map_err(|_| Error::Invalid("tool data does not match type or schema".into()))?;
+            input_data.validate(input)?;
             serde_json::from_value::<I>(input.clone())
                 .map_err(|_| Error::Invalid("tool data does not match type or schema".into()))?;
             Ok(())
@@ -722,26 +728,14 @@ impl Registry {
                 let f = f.clone();
                 let input_check = input_check.clone();
                 let output_check = output_check.clone();
-                let typed_input_check = typed_input_check.clone();
-                let typed_output_check = typed_output_check.clone();
                 Box::pin(async move {
-                    input_check.validate(&input).map_err(|_| {
-                        Error::Invalid("tool data does not match type or schema".into())
-                    })?;
-                    typed_input_check.validate(&input).map_err(|_| {
-                        Error::Invalid("tool data does not match type or schema".into())
-                    })?;
+                    input_check.validate(&input)?;
                     let typed = serde_json::from_value(input).map_err(|_| {
                         Error::Invalid("tool data does not match type or schema".into())
                     })?;
                     let output = serde_json::to_value(f(context, typed).await?)
                         .map_err(|_| Error::Internal("tool output cannot be serialized".into()))?;
-                    output_check.validate(&output).map_err(|_| {
-                        Error::Invalid("tool data does not match type or schema".into())
-                    })?;
-                    typed_output_check.validate(&output).map_err(|_| {
-                        Error::Invalid("tool data does not match type or schema".into())
-                    })?;
+                    output_check.validate(&output)?;
                     Ok(output)
                 })
             };
@@ -757,6 +751,7 @@ impl Registry {
             input_validator: Arc::new(input_validator),
             request_context_validator: None,
             model_output_formatter: None,
+            model_text,
         };
         self.insert_tool(tool)?;
         Ok(())
@@ -811,6 +806,7 @@ impl Registry {
             input_validator: Arc::new(input_validator),
             request_context_validator: None,
             model_output_formatter: None,
+            model_text,
         };
         // Keep read_only strictly false whenever approval is required or capabilities permit writes.
         if tool.definition.require_approval {
@@ -874,6 +870,7 @@ impl Registry {
             input_validator: Arc::new(input_validator),
             request_context_validator: None,
             model_output_formatter: None,
+            model_text,
         })?;
         Ok(())
     }
@@ -929,6 +926,7 @@ impl Registry {
             input_validator: Arc::new(input_validator),
             request_context_validator: None,
             model_output_formatter: None,
+            model_text,
         })
     }
     /// Grants a tool permission to launch one exact local workflow in the background.
@@ -1018,6 +1016,7 @@ impl Registry {
             }),
             request_context_validator: None,
             model_output_formatter: None,
+            model_text,
         })
     }
 
@@ -1097,6 +1096,7 @@ impl Registry {
             }),
             request_context_validator: None,
             model_output_formatter: None,
+            model_text,
         })
     }
 
@@ -1272,6 +1272,34 @@ impl Registry {
         self.model_version(reference)
             .is_some_and(crate::AgentModel::available)
     }
+    /// Loads on another thread what a run is about to need: the facts about known models, which the
+    /// first request waits for, and the validators of generated tool schemas.
+    pub(crate) fn prepare_in_background(&self) {
+        let routed = self
+            .agent_versions
+            .values()
+            .map(|agent| &agent.model)
+            .chain(self.models.values().map(|(_, model)| model))
+            .any(|model| matches!(model, crate::AgentModel::Router(_)));
+        let schemas = self.generated_schemas.clone();
+        if !routed && schemas.is_empty() {
+            return;
+        }
+        // Whatever the thread has not done, or when it cannot start, is done on first use.
+        let _ = std::thread::Builder::new()
+            .name("ruza-prepare".into())
+            .spawn(move || {
+                if routed {
+                    rig_core::catalog::Catalog::builtin();
+                }
+                for schema in schemas {
+                    if let Err(error) = schema.compiled() {
+                        tracing::error!(%error, "a tool type has an invalid schema");
+                    }
+                }
+            });
+    }
+
     pub(crate) fn registered_models(
         &self,
     ) -> impl Iterator<Item = (&crate::config::ModelRef, &crate::AgentModel)> {
@@ -1378,6 +1406,18 @@ impl Registry {
             fallback.validate()?;
         }
         validate_agent_delegates(&agent.delegates, agent.tools.iter().map(String::as_str))?;
+        for (alias, description) in &agent.delegate_descriptions {
+            if !agent.delegates.iter().any(|it| it.alias == *alias) {
+                return Err(Error::Invalid(format!(
+                    "a description is given for {alias}, which is no delegate of the agent"
+                )));
+            }
+            if description.trim().is_empty() || description.len() > MAX_DELEGATE_DESCRIPTION_BYTES {
+                return Err(Error::Invalid(format!(
+                    "the description of delegate {alias} must have 1 to {MAX_DELEGATE_DESCRIPTION_BYTES} bytes"
+                )));
+            }
+        }
         if agent.max_steps == 0
             || agent.max_steps > crate::agent::MAX_AGENT_STEPS
             || agent.max_concurrent_tools == 0
@@ -1888,6 +1928,17 @@ impl Registry {
             current.definition.read_only = read_only;
         }
         Ok(())
+    }
+    /// Replaces [`model_text`] for a tool whose outputs have an envelope around their text.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn set_model_text(&mut self, id: &str, read: fn(&Value) -> Result<String>) {
+        if let Some(tool) = self.tools.get_mut(id) {
+            tool.model_text = read;
+            let version = (id.to_owned(), tool.definition.version.clone());
+            if let Some(tool) = self.tool_versions.get_mut(&version) {
+                tool.model_text = read;
+            }
+        }
     }
     /// Attaches a model-output formatter to a registered tool version; durable ledgers and events still store the full JSON output.
     pub fn set_tool_model_output_formatter<F>(
@@ -2589,5 +2640,14 @@ mod registration_tests {
                 .unwrap(),
             "src/lib.rs: 42 lines"
         );
+    }
+
+    #[test]
+    fn the_model_reads_text_as_it_is_and_other_values_as_json() {
+        let code = "fn main() {\n\tprintln!(\"hi\");\n}\n";
+        assert_eq!(model_text(&json!(code)).unwrap(), code);
+        assert_eq!(model_text(&json!("")).unwrap(), r#""""#);
+        assert_eq!(model_text(&json!({"a": "b"})).unwrap(), r#"{"a":"b"}"#);
+        assert_eq!(model_text(&json!(["a"])).unwrap(), r#"["a"]"#);
     }
 }

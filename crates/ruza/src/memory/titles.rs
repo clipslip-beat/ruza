@@ -12,7 +12,7 @@ use super::{
 use crate::{Error, Registry, Result, Run, RunStatus, Runtime, Thread, config::ModelRef};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Row, SqliteConnection};
+use sqlx::SqliteConnection;
 
 /// Internal agent that writes titles; the shared prefix hides it from catalogs and direct runs.
 const AGENT_ID: &str = "__ruza_observation_titler";
@@ -220,15 +220,16 @@ pub(crate) fn start_worker(runtime: &Runtime) -> Result<()> {
             }
             let Some(inner) = weak.upgrade() else { break };
             let runtime = Runtime { inner };
-            let pending: Result<Option<(String, String)>> = async {
-                let row = sqlx::query("SELECT id,data FROM thread_jobs WHERE kind=? AND status='queued' AND json_extract(data,'$.config')=json(?) ORDER BY rowid LIMIT 1")
-                    .bind(JOB_KIND)
-                    .bind(&config_key)
-                    .fetch_optional(&runtime.inner.pool)
-                    .await?;
-                Ok(row.map(|row| (row.get(0), row.get(1))))
-            }
-            .await;
+            let pending = runtime
+                .inner.queues.look(crate::queues::Queue::Titles, async |db: &mut sqlx::SqliteConnection| {
+                    let job: Option<(String, String)> = sqlx::query_as("SELECT id,data FROM thread_jobs WHERE kind=? AND status='queued' AND json_extract(data,'$.config')=json(?) ORDER BY rowid LIMIT 1")
+                        .bind(JOB_KIND)
+                        .bind(&config_key)
+                        .fetch_optional(db)
+                        .await?;
+                    Ok(job)
+                })
+                .await;
             if let Ok(Some((key, data))) = pending {
                 if let Err(error) = drive(&runtime, &key, &data).await {
                     if shutdown.is_cancelled() {

@@ -532,7 +532,8 @@ mod tests {
 
     #[tokio::test]
     async fn interrupts_endless_microtask_chains() {
-        // Every job is short, so only the interrupt handler can end these scripts.
+        // Every job is short, so only the interrupt handler can end these scripts. Two of them use
+        // more and more memory, and a fast machine would reach that limit first.
         for source in [
             "while (true) await null;",
             "while (true) { try { await null; } catch (_) {} }",
@@ -546,6 +547,7 @@ mod tests {
                     source.into(),
                     CodeModeLimits {
                         timeout_ms: 100,
+                        max_memory_bytes: 1024 * 1024 * 1024,
                         ..CodeModeLimits::default()
                     },
                     Arc::new(Bridge::default()),

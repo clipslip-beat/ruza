@@ -835,6 +835,112 @@ async fn exec_offline_and_keyless_sessions_rename_and_archive() {
     assert_eq!(restored_list.len(), 1);
     assert_eq!(restored_list[0]["id"], thread_id);
     assert_eq!(restored_list[0]["archived"], false);
+
+    // Deleting asks first, and takes the copies kept for undo along.
+    let sessions = |args: &[&str]| {
+        let mut command = clean_cli_command(home.path());
+        command.arg("-C").arg(workspace.path()).arg("sessions");
+        command.args(args);
+        command.output()
+    };
+    let refused = sessions(&["delete", &thread_id]).await.unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--yes"));
+    let projects = home.path().join("projects");
+    let project = std::fs::read_dir(projects).unwrap().next().unwrap();
+    let project = project.unwrap().path();
+    let run = {
+        let runtime = Runtime::open(project.join("ruza.db"), Registry::new());
+        let runs = runtime.await.unwrap().list_runs(None).await.unwrap();
+        runs[0].id.to_string()
+    };
+    for name in [run.as_str(), "run_of_another_session"] {
+        std::fs::create_dir_all(project.join("checkpoints").join(name)).unwrap();
+    }
+    // A copy goes on by itself: in one step, or created first.
+    let picture = home.path().join("shot.png");
+    std::fs::write(&picture, b"\x89PNG").unwrap();
+    let copied = sessions(&["fork", &thread_id]).await.unwrap();
+    let copied = String::from_utf8(copied.stdout).unwrap();
+    assert!(
+        copied.contains("Renamed Offline Session (fork)"),
+        "{copied}"
+    );
+    let forked = clean_cli_command(home.path())
+        .arg("-C")
+        .arg(workspace.path())
+        .args([
+            "exec",
+            "--offline",
+            "--session",
+            &thread_id,
+            "--fork",
+            "try",
+        ])
+        .arg("--image")
+        .arg(&picture)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        forked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forked.stderr)
+    );
+    let copies = sessions(&["--json"]).await.unwrap().stdout;
+    let copies: Vec<Value> = serde_json::from_slice(&copies).unwrap();
+    assert_eq!(copies.len(), 3);
+    let mut pictures = 0;
+    for copy in copies.iter().filter(|it| it["id"] != thread_id) {
+        let id = copy["id"].as_str().unwrap();
+        let export = sessions(&["export", id]).await.unwrap().stdout;
+        pictures += usize::from(String::from_utf8(export).unwrap().contains("iVBORw=="));
+        let deleted = sessions(&["delete", id, "--yes"]).await.unwrap();
+        assert!(deleted.status.success());
+    }
+    assert_eq!(pictures, 1);
+
+    let export = sessions(&["export", &thread_id]).await.unwrap().stdout;
+    let file = home.path().join("session.json");
+    std::fs::write(&file, export).unwrap();
+    let deleted = sessions(&["delete", &thread_id, "--yes"]).await.unwrap();
+    assert!(
+        deleted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deleted.stderr)
+    );
+    let copies = std::fs::read_dir(project.join("checkpoints")).unwrap();
+    let copies: Vec<_> = copies.map(|copy| copy.unwrap().file_name()).collect();
+    assert_eq!(copies, ["run_of_another_session"]);
+    let left = sessions(&["--json"]).await.unwrap().stdout;
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&left).unwrap().len(),
+        0
+    );
+
+    // The file brings it back, and the conversation goes on.
+    let imported = sessions(&["import", file.to_str().unwrap()]).await.unwrap();
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let back = sessions(&["--json"]).await.unwrap().stdout;
+    let back: Vec<Value> = serde_json::from_slice(&back).unwrap();
+    assert_eq!(back[0]["id"], thread_id);
+    assert_eq!(back[0]["title"], "Renamed Offline Session");
+    let next = clean_cli_command(home.path())
+        .arg("-C")
+        .arg(workspace.path())
+        .args(["exec", "--offline", "--session", &thread_id, "go on"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
 }
 
 #[tokio::test]
@@ -1112,4 +1218,52 @@ async fn mcp_stdio_exposes_non_interactive_agent_via_mcp_agent_flag() {
     .await
     .unwrap();
     assert_eq!(connection.tool_ids(), ["sub__ruza-explorer"]);
+}
+
+#[tokio::test]
+async fn serve_stops_with_a_reason_when_the_bot_cannot_start() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let platform = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = platform.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = platform.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            let answer = r#"{"code":10014,"msg":"app id not exists"}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                answer.len()
+            );
+            let _ = socket.write_all((head + answer).as_bytes()).await;
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("feishu.json");
+    for (agent, reason) in [("openai", "10014"), ("nobody", "the agent nobody")] {
+        let settings = serde_json::json!({
+            "app_id": "cli_1", "app_secret_env": "FEISHU_APP_SECRET", "agent": agent,
+            "allowed_senders": [], "base_url": format!("http://{address}"),
+        });
+        std::fs::write(&file, settings.to_string()).unwrap();
+        let serving = clean_cli_command(dir.path())
+            .env("OPENAI_API_KEY", "sk-dummy-startup-check")
+            .env("FEISHU_APP_SECRET", "s3cret")
+            .args(["serve", "--bind", "127.0.0.1:0", "--openai-model", "gpt-5"])
+            .arg("--database")
+            .arg(dir.path().join("bot.db"))
+            .arg("--feishu")
+            .arg(&file)
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(Duration::from_secs(20), serving)
+            .await
+            .expect("it goes on without its bot")
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(reason) && !stderr.contains("s3cret"),
+            "{stderr}"
+        );
+    }
 }

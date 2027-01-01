@@ -75,6 +75,7 @@ fn registry_model(effects: Arc<AtomicUsize>, model: AgentModel, review: bool) ->
     let mut parent = AgentDefinition::new("parent", "1", model)
         .with_tools(["delegate_plain"])
         .with_delegates(vec![binding])
+        .with_delegate_description("work", "Does the work in a workshop.")
         .with_max_steps(8);
     if review {
         registry
@@ -492,6 +493,12 @@ async fn model_receives_each_mixed_batch_answer_under_original_provider_call_id(
     let requests = fixture.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2);
     let tools = requests[0]["tools"].as_array().unwrap();
+    assert!(
+        requests[0]["tools"]
+            .to_string()
+            .contains("Does the work in a workshop."),
+        "{tools:?}"
+    );
     assert!(tools.iter().any(|tool| tool["name"] == "delegate_work"));
     assert!(tools.iter().any(|tool| tool["name"] == "delegate_plain"));
     let answers: Vec<_> = requests[1]["messages"]

@@ -28,7 +28,7 @@ async fn drive(
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let worker = Worker::new(client, tx);
-    tokio::spawn(worker.clone().bootstrap());
+    tokio::spawn(worker.clone().bootstrap(true));
     let outcome = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(event) = rx.recv().await {
             for command in app.update(event) {

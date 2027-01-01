@@ -90,7 +90,7 @@ async fn v12_migrates_old_metadata_and_keeps_a_v11_backup() {
             .fetch_one(&pool)
             .await
             .unwrap(),
-        24
+        25
     );
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT metadata FROM retrieval_documents")

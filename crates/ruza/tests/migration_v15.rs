@@ -103,7 +103,7 @@ async fn v14_upgrade_preserves_completed_run_and_contexts_with_restorable_backup
             .fetch_one(&pool)
             .await
             .unwrap(),
-        24
+        25
     );
     assert_eq!(contexts(&pool, &done.id).await, frozen);
     assert_eq!(
@@ -203,7 +203,7 @@ async fn v15_incomplete_state_or_recall_schema_is_rejected() {
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
-            24
+            25
         );
         pool.close().await;
     }

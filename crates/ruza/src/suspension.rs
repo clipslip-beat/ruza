@@ -221,6 +221,17 @@ pub enum SuspensionReason {
 }
 
 /// Projects suspensions using the caller's transaction snapshot so command results and read APIs observe the same tickets.
+/// A run, whether [`project_run_suspensions`] would find anything to add to it, and whether it is
+/// being stopped.
+pub(crate) const RUN_AND_WHETHER_IT_WAITS: &str = "SELECT data, \
+    EXISTS(SELECT 1 FROM calls WHERE run_id=?1 AND status='unknown') \
+    OR (NOT EXISTS(SELECT 1 FROM run_controls WHERE run_id=?1) AND ( \
+        EXISTS(SELECT 1 FROM approvals WHERE run_id=?1) \
+        OR EXISTS(SELECT 1 FROM waits WHERE run_id=?1 AND status='\"pending\"') \
+        OR EXISTS(SELECT 1 FROM tool_suspensions WHERE run_id=?1 AND status='pending'))), \
+    EXISTS(SELECT 1 FROM run_controls WHERE run_id=?1) \
+    FROM runs WHERE id=?1";
+
 pub(crate) async fn project_run_suspensions(
     db: &mut sqlx::SqliteConnection,
     run: &mut Run,

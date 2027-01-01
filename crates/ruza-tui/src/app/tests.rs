@@ -377,7 +377,7 @@ fn slash_popup_completes_and_runs_commands() {
     assert_eq!(
         app.slash_matches()
             .iter()
-            .map(|c| c.name)
+            .map(|(name, _)| *name)
             .collect::<Vec<_>>(),
         vec!["/resume", "/rename", "/resolve"]
     );
@@ -1149,4 +1149,69 @@ fn model_overlay_filters_and_switches_targets_by_label_and_suffix() {
         "ruza-openai-compatible-claude-sonnet-4"
     );
     assert_eq!(app.status, "using openai-compatible/claude-sonnet-4");
+}
+
+#[test]
+fn a_picture_goes_with_the_next_message_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shot.png");
+    std::fs::write(&path, b"\x89PNG").unwrap();
+    let mut app = App::new("local");
+    ready(&mut app, vec![]);
+    type_text(&mut app, "/image missing.png");
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(matches!(app.transcript.last(), Some(Entry::Error(_))));
+    type_text(&mut app, &format!("/image {}", path.display()));
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(app.status.contains("attached"), "{}", app.status);
+
+    type_text(&mut app, "What is this?");
+    let sent = app.update(key(KeyCode::Enter));
+    let image = json!({"type": "image", "media_type": "image/png", "data": "iVBORw=="});
+    let expected = json!([{"type": "text", "text": "What is this?"}, image]);
+    assert!(matches!(&sent[0], Command::Send { input, .. } if *input == expected));
+    assert_eq!(crate::worker::title_from(&expected), "What is this?");
+    assert_eq!(crate::worker::title_from(&json!([1, 2])), "[1,2]");
+    let shown = Entry::User("What is this?\n[image]".into());
+    assert_eq!(app.transcript.last(), Some(&shown));
+    // A resumed session shows the same, not the data.
+    let mut history = run("run-1", "success", json!([]));
+    history.input = expected;
+    app.update(AppEvent::ThreadLoaded {
+        thread: thread("thr-1"),
+        runs: vec![RunHistory {
+            run: history,
+            events: vec![],
+        }],
+    });
+    assert_eq!(app.transcript[0], shown);
+    type_text(&mut app, "And now?");
+    let sent = app.update(key(KeyCode::Enter));
+    assert!(matches!(&sent[0], Command::Send { input, .. } if input == "And now?"));
+}
+
+#[test]
+fn a_prompt_from_a_file_is_a_slash_command() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("review.md"), "Review $ARGUMENTS.").unwrap();
+    let commands = crate::commands::discover(&[dir.path().to_owned()]);
+    let mut app = App::new("local").with_commands(commands);
+    ready(&mut app, vec![]);
+    type_text(&mut app, "/rev");
+    assert_eq!(app.slash_matches(), [("/review", "Review $ARGUMENTS.")]);
+    app.update(key(KeyCode::Tab));
+    assert_eq!(app.composer.text(), "/review ");
+    type_text(&mut app, "src");
+    let sent = app.update(key(KeyCode::Enter));
+    assert!(matches!(&sent[0], Command::Send { input, .. } if input == "Review src."));
+    assert_eq!(
+        app.transcript.last(),
+        Some(&Entry::User("Review src.".into()))
+    );
+
+    // While the agent works it waits like any other message.
+    app.update(AppEvent::RunStarted(run("run-1", "running", json!([]))));
+    type_text(&mut app, "/review docs");
+    assert!(app.update(key(KeyCode::Enter)).is_empty());
+    assert!(app.status.contains("queued"), "{}", app.status);
 }

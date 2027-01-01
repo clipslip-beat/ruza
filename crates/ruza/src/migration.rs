@@ -11,7 +11,7 @@ pub(crate) async fn migrate(
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(pool)
         .await?;
-    if (2..=24).contains(&version) {
+    if (2..=25).contains(&version) {
         let columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('calls')")
                 .fetch_all(pool)
@@ -240,7 +240,7 @@ pub(crate) async fn migrate(
             backup_v12(pool, path).await?;
             migrate_v12(pool).await?;
         }
-        validate_v12(pool).await?;
+        validate_v12(pool, version < 25).await?;
         if version < 13 {
             let mut backup = path.as_os_str().to_os_string();
             backup.push(format!(".pre-v13-{}.sqlite", crate::runtime::token()));
@@ -253,7 +253,7 @@ pub(crate) async fn migrate(
             crate::workspace_files::backup(pool, Path::new(&backup)).await?;
             migrate_v14(pool).await?;
         }
-        validate_v13(pool).await?;
+        validate_v13(pool, version < 25).await?;
         if version < 15 {
             let mut backup = path.as_os_str().to_os_string();
             backup.push(format!(".pre-v15-{}.sqlite", crate::runtime::token()));
@@ -342,6 +342,15 @@ pub(crate) async fn migrate(
             migrate_v24(pool).await?;
         }
         validate_v24(pool).await?;
+        if version < 25 {
+            if version == 24 {
+                let mut backup = path.as_os_str().to_os_string();
+                backup.push(format!(".pre-v25-{}.sqlite", crate::runtime::token()));
+                crate::workspace_files::backup(pool, Path::new(&backup)).await?;
+            }
+            migrate_v25(pool).await?;
+        }
+        validate_v25(pool).await?;
         return Ok(());
     }
     if version != 0 {
@@ -842,10 +851,10 @@ pub(crate) async fn migrate(
         backup_v12(pool, path).await?;
     }
     migrate_v12(pool).await?;
-    validate_v12(pool).await?;
+    validate_v12(pool, true).await?;
     migrate_v13(pool).await?;
     migrate_v14(pool).await?;
-    validate_v13(pool).await?;
+    validate_v13(pool, true).await?;
     migrate_v15(pool).await?;
     validate_v15(pool).await?;
     migrate_v16(pool).await?;
@@ -865,7 +874,9 @@ pub(crate) async fn migrate(
     migrate_v23(pool).await?;
     validate_v23(pool).await?;
     migrate_v24(pool).await?;
-    validate_v24(pool).await
+    validate_v24(pool).await?;
+    migrate_v25(pool).await?;
+    validate_v25(pool).await
 }
 
 async fn migrate_v3(pool: &SqlitePool) -> Result<()> {
@@ -1267,7 +1278,9 @@ async fn migrate_v12(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-async fn validate_v12(pool: &SqlitePool) -> Result<()> {
+/// Reads every thread and document only for an `upgrade`: at an ordinary start that would take longer
+/// the more there is, and the rows have been checked before.
+async fn validate_v12(pool: &SqlitePool, upgrade: bool) -> Result<()> {
     let metadata: Option<(String, i64, Option<String>)> = sqlx::query_as(
         "SELECT type,\"notnull\",dflt_value FROM pragma_table_info('retrieval_documents') WHERE name='metadata'",
     ).fetch_optional(pool).await?;
@@ -1288,6 +1301,9 @@ async fn validate_v12(pool: &SqlitePool) -> Result<()> {
         .collect();
     if !normalized.contains("check(json_valid(metadata)andjson_type(metadata)='object'andlength(cast(metadataasblob))<=16384)") {
         return Err(Error::Conflict("database v12 document metadata constraints are incomplete, cannot recover safely".into()));
+    }
+    if !upgrade {
+        return Ok(());
     }
     let invalid: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM threads WHERE json_type(data,'$.archived') IS NULL OR json_type(data,'$.archived') NOT IN ('true','false')",
@@ -1439,7 +1455,8 @@ async fn migrate_v13(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-async fn validate_v13(pool: &SqlitePool) -> Result<()> {
+/// Checks the delegated calls that have not ended, which recovery relies on, and all for an `upgrade`.
+async fn validate_v13(pool: &SqlitePool, upgrade: bool) -> Result<()> {
     for (table, columns) in [
         ("workspace_identity", &["singleton", "data", "peer"][..]),
         (
@@ -1475,17 +1492,26 @@ async fn validate_v13(pool: &SqlitePool) -> Result<()> {
     )
     .fetch_one(pool)
     .await?;
-    let invalid: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM calls WHERE kind NOT IN ('tool','delegate')")
-            .fetch_one(pool)
-            .await?;
     let index:i64=sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='child_invocations_workflow_node'").fetch_one(pool).await?;
-    if kind != 1 || invalid != 0 || index != 1 {
+    if kind != 1 || index != 1 {
         return Err(Error::Conflict(
             "database v14 call structure is incomplete".into(),
         ));
     }
-    let broken:i64=sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM calls c LEFT JOIN child_invocations ch ON ch.parent_call_id=c.id WHERE c.kind='delegate' AND (ch.id IS NULL OR ch.origin_kind!='agent_tool' OR ch.parent_run_id!=c.run_id OR ch.parent_node_id!=c.node_instance_id)) + (SELECT COUNT(*) FROM child_invocations ch LEFT JOIN calls c ON c.id=ch.parent_call_id WHERE ch.origin_kind='agent_tool' AND (c.id IS NULL OR c.kind!='delegate' OR json_extract(ch.data,'$.origin.kind') IS NOT 'agent_tool' OR json_extract(ch.data,'$.origin.call_id') IS NOT ch.parent_call_id))").fetch_one(pool).await?;
+    let (open_calls, open_children) = if upgrade {
+        ("", "")
+    } else {
+        // Spelled out, because an index can answer this but not `NOT IN`.
+        (
+            " AND c.status IN ('pending','approved','started','waiting_child','unknown')",
+            " AND ch.applied=0",
+        )
+    };
+    let broken: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT (SELECT COUNT(*) FROM calls c LEFT JOIN child_invocations ch ON ch.parent_call_id=c.id WHERE c.kind='delegate'{open_calls} AND (ch.id IS NULL OR ch.origin_kind!='agent_tool' OR ch.parent_run_id!=c.run_id OR ch.parent_node_id!=c.node_instance_id)) + (SELECT COUNT(*) FROM child_invocations ch LEFT JOIN calls c ON c.id=ch.parent_call_id WHERE ch.origin_kind='agent_tool'{open_children} AND (c.id IS NULL OR c.kind!='delegate' OR json_extract(ch.data,'$.origin.kind') IS NOT 'agent_tool' OR json_extract(ch.data,'$.origin.call_id') IS NOT ch.parent_call_id))"
+    )))
+    .fetch_one(pool)
+    .await?;
     if broken != 0 {
         return Err(Error::Conflict(
             "delegation call ledger association is incomplete".into(),
@@ -1993,6 +2019,40 @@ async fn validate_v22(pool: &SqlitePool) -> Result<()> {
             "database v22 thread job structure is incomplete, cannot recover safely".into(),
         ));
     }
+    Ok(())
+}
+
+async fn validate_v25(pool: &SqlitePool) -> Result<()> {
+    let ddl = crate::agent::checkpoint::AGENT_MESSAGES_V25_DDL;
+    let index: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='runs_open' AND sql=?",
+    )
+    .bind(crate::runtime::OPEN_RUNS_V25_DDL)
+    .fetch_one(pool)
+    .await?;
+    if index != 1 || !has_table(pool, "agent_messages", ddl).await? {
+        return Err(Error::Conflict(
+            "database v25 structure is incomplete, cannot recover safely".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Messages of an agent run become rows. Runs that are under way are converted when they go on,
+/// because their snapshots keep the older format until then.
+async fn migrate_v25(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin_with(crate::runtime::BEGIN_WRITE).await?;
+    for ddl in [
+        crate::agent::checkpoint::AGENT_MESSAGES_V25_DDL,
+        // A start looks for the runs to go on with. Without this it would read all there ever were.
+        crate::runtime::OPEN_RUNS_V25_DDL,
+    ] {
+        sqlx::query(ddl).execute(&mut *tx).await?;
+    }
+    sqlx::query("PRAGMA user_version=25")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 

@@ -38,7 +38,7 @@ async fn v16_upgrade_creates_jobs_selection_and_private_backup() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
     let index: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type='index' AND name='observation_jobs_status_updated'").fetch_one(&pool).await.unwrap();
     assert_eq!(index, 1);
     let selection: i64 = sqlx::query_scalar("SELECT count(*) FROM pragma_table_info('run_contexts') WHERE name='agent_selection' AND type='TEXT' AND [notnull]=0").fetch_one(&pool).await.unwrap();

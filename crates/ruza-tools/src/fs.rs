@@ -21,17 +21,22 @@ const MAX_FIND_RESULTS: usize = 500;
 const MAX_SEARCH_MATCHES: usize = 200;
 const MAX_CONTEXT_LINES: usize = 10;
 const MAX_REPORTED_MATCH_LINES: usize = 10;
+/// Lines of an `old_string` used to find what it was meant to match.
+const MAX_COMPARED_LINES: usize = 50;
 /// Files larger than this are never loaded into memory by the tools.
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// One text replacement within a [`multi_edit`] call.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[schemars(description = "")]
 pub struct FileEdit {
-    /// Exact text to replace, including indentation. Must be unique unless `replace_all` is set.
+    /// Must be unique unless `replace_all` is set.
     pub old_string: String,
     /// Replacement text.
+    #[schemars(description = "")]
     pub new_string: String,
     /// Replace every occurrence instead of requiring a unique match.
+    #[schemars(description = "")]
     #[serde(default)]
     pub replace_all: bool,
 }
@@ -254,9 +259,10 @@ pub fn search_with_options(
     let ctx = context_lines.min(MAX_CONTEXT_LINES);
     let mut out = String::new();
     let mut matches = 0usize;
+    let mut files = 0usize;
     let mut truncated = false;
 
-    'files: for entry in walker.build().flatten() {
+    for entry in walker.build().flatten() {
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
@@ -269,18 +275,19 @@ pub fn search_with_options(
         let Ok(text) = load_text(workspace, entry.path()) else {
             continue;
         };
-        let display = workspace.display(entry.path());
+        let before = matches;
+        let heading = out.len();
         if ctx == 0 {
             for (index, line) in text.lines().enumerate() {
                 if regex.is_match(line) {
                     if matches == MAX_SEARCH_MATCHES {
                         truncated = true;
-                        break 'files;
+                        break;
                     }
                     matches += 1;
                     let _ = writeln!(
                         out,
-                        "{display}:{}: {}",
+                        "{}: {}",
                         index + 1,
                         truncate_chars(line.trim_end(), 300)
                     );
@@ -314,7 +321,7 @@ pub fn search_with_options(
                 }
                 let mut mp = 0usize;
                 for (start, end) in ranges {
-                    if !out.is_empty() {
+                    if out.len() > heading {
                         out.push_str("--\n");
                     }
                     for (idx, line) in lines.iter().enumerate().take(end + 1).skip(start) {
@@ -325,29 +332,34 @@ pub fn search_with_options(
                         let sep = if is_match { ':' } else { '-' };
                         let _ = writeln!(
                             out,
-                            "{display}{sep}{}{sep} {}",
+                            "{}{sep} {}",
                             idx + 1,
                             truncate_chars(line.trim_end(), 300)
                         );
                     }
                 }
             }
-            if truncated {
-                break 'files;
-            }
+        }
+        // The path once per file, not on each line: a model reads and pays for all of it.
+        if matches > before {
+            files += 1;
+            out.insert_str(heading, &format!("{}\n", workspace.display(entry.path())));
+        }
+        if truncated {
+            break;
         }
     }
 
-    if matches == 0 {
-        return format!("No matches for {pattern}.");
+    // Models count badly, so say how many there are, and do it first: the end can be cut off.
+    match (matches, files) {
+        (0, _) => format!("No matches for {pattern}."),
+        _ if truncated => format!(
+            "More than {MAX_SEARCH_MATCHES} matching lines; narrow the search. The first {MAX_SEARCH_MATCHES}:\n{out}"
+        ),
+        (1, _) => out,
+        (_, 1) => format!("{matches} matching lines:\n{out}"),
+        _ => format!("{matches} matching lines in {files} files:\n{out}"),
     }
-    if truncated {
-        let _ = writeln!(
-            out,
-            "… results truncated at {MAX_SEARCH_MATCHES} matches; narrow the search"
-        );
-    }
-    out
 }
 
 pub fn write_file(workspace: &Workspace, path: &str, content: &str) -> String {
@@ -702,7 +714,96 @@ fn not_found_message(name: &str, content: &str, old_string: &str) -> String {
             "old_string was not found in {name}. Hint: a match exists when trailing spaces or tabs at the end of lines are ignored; check trailing horizontal whitespace. Read the file again and copy the text exactly."
         );
     }
-    format!("old_string was not found in {name}. Read the file again and copy the text exactly.")
+    let exact = |file: &str, old: &str| file == old;
+    let indented = |file: &str, old: &str| file.trim() == old.trim();
+    let difference = match first_difference(&lf_content, &lf_old, exact) {
+        Closest::Nothing => first_difference(&lf_content, &lf_old, indented),
+        found => found,
+    };
+    match difference {
+        Closest::Differs(number, in_file, in_old) => {
+            let in_file = truncate_chars(in_file, 300);
+            let in_old = truncate_chars(in_old, 300);
+            format!(
+                "old_string was not found in {name}. Line {number} of the file is\n{in_file}\nbut old_string has\n{in_old}\nCopy the text exactly."
+            )
+        }
+        Closest::Indentation(number, in_file, in_old) => format!(
+            "old_string was not found in {name}. Only the indentation differs: line {number} of the file starts with {}, but in old_string with {}. Correct old_string and new_string.",
+            describe_indentation(in_file),
+            describe_indentation(in_old),
+        ),
+        Closest::Same => format!(
+            "old_string was not found in {name}. Read the file again and copy the text exactly."
+        ),
+        Closest::Nothing => format!(
+            "old_string was not found in {name}, nor any whole line of it. Check that this is the right file, read it again and copy the text exactly."
+        ),
+    }
+}
+
+/// How the lines of a file compare with the `old_string` that was meant for them. The fields are
+/// the number of the first line that differs, that line of the file and that of `old_string`.
+#[derive(Debug, PartialEq)]
+enum Closest<'a> {
+    Nothing,
+    Same,
+    Indentation(usize, &'a str, &'a str),
+    Differs(usize, &'a str, &'a str),
+}
+
+/// Puts `old` where most of its lines are `alike` in `content`, and compares them there.
+fn first_difference<'a>(
+    content: &'a str,
+    old: &'a str,
+    alike: impl Fn(&str, &str) -> bool,
+) -> Closest<'a> {
+    let file: Vec<&str> = content.lines().collect();
+    let old: Vec<&str> = old.lines().take(MAX_COMPARED_LINES).collect();
+    let Some(last) = old.len().checked_sub(1) else {
+        return Closest::Nothing;
+    };
+    // The first and the last line may be parts of a line.
+    let equal = |index: usize, line: &str| {
+        line == old[index]
+            || (last > 0 && index == 0 && line.ends_with(old[0]))
+            || (last > 0 && index == last && line.starts_with(old[last]))
+    };
+    let pairs = |start: usize| file[start..].iter().copied().take(old.len()).enumerate();
+    let score = |start: usize| {
+        pairs(start)
+            .filter(|(index, line)| {
+                !old[*index].trim().is_empty() && (equal(*index, line) || alike(line, old[*index]))
+            })
+            .count()
+    };
+    let best = (0..file.len())
+        .map(|start| (score(start), start))
+        .max_by_key(|(count, start)| (*count, std::cmp::Reverse(*start)));
+    let Some((1.., start)) = best else {
+        return Closest::Nothing;
+    };
+    let differs = |(index, line): &(usize, &str)| !equal(*index, line);
+    let Some((index, line)) = pairs(start).find(differs) else {
+        return Closest::Same;
+    };
+    let only_indentation = pairs(start).count() == old.len()
+        && pairs(start).all(|(index, line)| line.trim() == old[index].trim());
+    if only_indentation {
+        Closest::Indentation(start + index + 1, line, old[index])
+    } else {
+        Closest::Differs(start + index + 1, line, old[index])
+    }
+}
+
+fn describe_indentation(line: &str) -> String {
+    let indentation = &line[..line.len() - line.trim_start().len()];
+    let tabs = indentation.matches('\t').count();
+    match (tabs, indentation.chars().count() - tabs) {
+        (0, spaces) => format!("{spaces} spaces"),
+        (tabs, 0) => format!("{tabs} tabs"),
+        (tabs, spaces) => format!("{tabs} tabs and {spaces} spaces"),
+    }
 }
 
 fn has_read_file_prefix_artifact(lf_content: &str, lf_old: &str) -> bool {
@@ -1036,6 +1137,67 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_edit_says_which_line_differs() {
+        let content =
+            "import re\n\ndef slug(text):\n    return re.sub(r'\\W+', '-', text)\n\nend\n";
+        let old = "def slug(text):\n    return re.sub(r'\\\\W+', '-', text)\n\nend";
+        assert_eq!(
+            not_found_message("util.py", content, old),
+            "old_string was not found in util.py. Line 4 of the file is\n    return re.sub(r'\\W+', '-', text)\nbut old_string has\n    return re.sub(r'\\\\W+', '-', text)\nCopy the text exactly."
+        );
+        let old = "  def slug(text):\n      return re.sub(r'\\W+', '-', text)\n\n  end";
+        assert_eq!(
+            not_found_message("util.py", content, old),
+            "old_string was not found in util.py. Only the indentation differs: line 3 of the file starts with 0 spaces, but in old_string with 2 spaces. Correct old_string and new_string."
+        );
+        assert!(not_found_message("util.py", content, "fn x()\n").contains("the right file"));
+
+        let exact = |file: &str, old: &str| file == old;
+        // The first and the last line may be parts of a line.
+        assert_eq!(
+            first_difference(
+                "  let a = 1;\n  let b = 2;\n  let c = 3;\n",
+                "a = 1;\n  let b = 3;\n  let c",
+                exact
+            ),
+            Closest::Differs(2, "  let b = 2;", "  let b = 3;")
+        );
+        for (content, old, found) in [
+            ("a\nb\n", "x\ny", Closest::Nothing),
+            ("", "x", Closest::Nothing),
+            ("a\n\nb", "\n\nc", Closest::Nothing),
+            ("a\n", "a\nb", Closest::Same),
+        ] {
+            assert_eq!(first_difference(content, old, exact), found);
+        }
+        assert_eq!(describe_indentation("\t\t x"), "2 tabs and 1 spaces");
+    }
+
+    #[test]
+    fn search_says_how_many_lines_match() {
+        let (dir, workspace) = workspace();
+        let lines = |count: usize| "needle needle\nhay\n".repeat(count);
+        let found =
+            |context| search_with_options(&workspace, "needle", None, None, false, false, context);
+        std::fs::write(dir.path().join("a.txt"), lines(1)).unwrap();
+        assert_eq!(found(0), "a.txt\n1: needle needle\n");
+        std::fs::write(dir.path().join("a.txt"), lines(3)).unwrap();
+        for context in [0, 1] {
+            assert!(found(context).starts_with("3 matching lines:\na.txt\n1: needle"));
+        }
+        std::fs::write(dir.path().join("b.txt"), lines(MAX_SEARCH_MATCHES - 3)).unwrap();
+        for context in [0, 1] {
+            assert!(found(context).starts_with("200 matching lines in 2 files:\n"));
+        }
+        std::fs::write(dir.path().join("c.txt"), lines(1)).unwrap();
+        for context in [0, 1] {
+            let found = found(context);
+            assert!(found.starts_with("More than 200 matching lines; narrow the search."));
+            assert!(!found.contains("c.txt"));
+        }
+    }
+
+    #[test]
     fn search_and_find_respect_gitignore_include_dotfiles_and_support_literal_and_context() {
         let (dir, workspace) = workspace();
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
@@ -1058,7 +1220,7 @@ mod tests {
 
         let found = search(&workspace, "fn \\w+", None, None, false);
         assert!(
-            found.contains("src/lib.rs:2: fn Visible(x: Vec<i32>) {}"),
+            found.contains("src/lib.rs\n2: fn Visible(x: Vec<i32>) {}"),
             "{found}"
         );
         assert!(!found.contains("target"));
@@ -1093,10 +1255,10 @@ mod tests {
                 Some("*.rs"),
                 false
             )
-            .contains("src/lib.rs:2:")
+            .starts_with("src/lib.rs\n2: ")
         );
 
-        // Literal search escapes regex metacharacters and context_lines emits path-line- context.
+        // Literal search escapes regex metacharacters and context_lines emits line- context.
         let ctx_out = search_with_options(
             &workspace,
             "Visible(x: Vec<i32>)",
@@ -1106,12 +1268,12 @@ mod tests {
             true,
             1,
         );
-        assert!(ctx_out.contains("src/lib.rs-1- line1"), "{ctx_out}");
+        assert!(ctx_out.starts_with("src/lib.rs\n1- line1"), "{ctx_out}");
         assert!(
-            ctx_out.contains("src/lib.rs:2: fn Visible(x: Vec<i32>) {}"),
+            ctx_out.contains("\n2: fn Visible(x: Vec<i32>) {}"),
             "{ctx_out}"
         );
-        assert!(ctx_out.contains("src/lib.rs-3- line3"), "{ctx_out}");
+        assert!(ctx_out.contains("\n3- line3"), "{ctx_out}");
 
         assert_eq!(find_files(&workspace, "**/*.rs", None), "src/lib.rs");
         assert!(list_dir(&workspace, None).contains("src/"));

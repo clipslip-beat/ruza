@@ -62,7 +62,7 @@ async fn upgrade_adds_the_queue_keeps_threads_and_backs_up() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
     let tables: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='thread_jobs'",
     )

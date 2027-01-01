@@ -5,10 +5,10 @@
 
 use crate::app::{
     AppEvent, COMPACT_PROMPT, Command, PURPOSE_CONTEXT_KEY, RunHistory, SUMMARY_PURPOSE,
-    TargetChoice, content_text,
+    TargetChoice, content_text, input_text, user_text,
 };
 use ruza_client::{
-    ApiClient, ApiError, BudgetSpec, ContextWindow, Run, RunEvent, StartRequest, Target,
+    ApiClient, ApiError, BudgetSpec, ContextWindow, Run, RunEvent, StartRequest, Target, Thread,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
@@ -73,12 +73,19 @@ impl Worker {
         self.emit(AppEvent::Error(format!("{context}: {error}")));
     }
 
-    pub async fn bootstrap(self) {
+    /// Loads what the server offers, and with `sessions` also the list of sessions, which takes
+    /// longer the more there are.
+    pub async fn bootstrap(self, sessions: bool) {
         let catalog = match self.client.catalog().await {
             Ok(catalog) => catalog,
             Err(error) => return self.fail("cannot load the catalog", error),
         };
-        match self.threads().await {
+        let threads = if sessions {
+            self.threads().await
+        } else {
+            Ok(Vec::new())
+        };
+        match threads {
             Ok(threads) => self.emit(AppEvent::Ready { catalog, threads }),
             Err(error) => self.fail("cannot load sessions", error),
         }
@@ -248,6 +255,16 @@ impl Worker {
                     Err(error) => self.fail("cannot rename the session", error),
                 }
             }
+            Command::Fork { thread_id, back } => match self.fork(&thread_id, back).await {
+                Ok((copy, draft)) => {
+                    let empty = copy.is_none();
+                    if let Some(copy) = copy {
+                        self.load_thread(copy.id).await;
+                    }
+                    self.emit(AppEvent::Forked { empty, draft });
+                }
+                Err(error) => self.fail("cannot copy the session", error),
+            },
             Command::Cancel { run_id } => {
                 if let Err(error) = self.client.cancel(&run_id).await {
                     self.fail("interrupt failed", error);
@@ -400,6 +417,39 @@ impl Worker {
     }
 
     /// Replays every run of a session from durable events, then follows a run that is still active.
+    /// The copy, unless it would be empty, and the text of the first message it leaves out.
+    async fn fork(
+        &self,
+        thread_id: &str,
+        back: usize,
+    ) -> Result<(Option<Thread>, Option<String>), ApiError> {
+        let mut through = None;
+        let mut draft = None;
+        if back > 0 {
+            let runs = self.client.runs(Some(thread_id)).await?;
+            let mut texts = runs.iter().enumerate().rev().filter_map(|(at, run)| {
+                // Pictures stay out of the draft.
+                let input = match &run.input {
+                    serde_json::Value::Array(parts) => &parts.first()?["text"],
+                    input => input,
+                };
+                let text = input.as_str().filter(|text| *text != COMPACT_PROMPT)?;
+                Some((at, user_text(text).unwrap_or(text)))
+            });
+            // More than there are means all of them.
+            let Some((at, text)) = texts.by_ref().take(back).last() else {
+                return Ok((None, None));
+            };
+            draft = Some(text.to_owned());
+            match at.checked_sub(1) {
+                Some(before) => through = Some(runs[before].id.clone()),
+                None => return Ok((None, draft)),
+            }
+        }
+        let copy = self.client.fork_thread(thread_id, through.as_deref());
+        Ok((Some(copy.await?), draft))
+    }
+
     async fn load_thread(&self, thread_id: String) {
         let thread = match self.client.thread(&thread_id).await {
             Ok(thread) => thread,
@@ -544,10 +594,7 @@ impl Worker {
 
 /// Session title from the first prompt: its first line, shortened.
 pub fn title_from(input: &serde_json::Value) -> String {
-    let text = match input {
-        serde_json::Value::String(text) => text.clone(),
-        other => other.to_string(),
-    };
+    let text = input_text(input);
     let first = text
         .lines()
         .find(|line| !line.trim().is_empty())
