@@ -40,7 +40,7 @@ iroh = { version = "1.4.1", default-features = false, features = ["tls-ring"], o
 
 [dev-dependencies]
 futures-util = "0.3"
-tokio-tungstenite = "0.29.0"
+tokio-tungstenite = "0.30.0"
 tokio-util = { version = "0.7", features = ["rt"] }
 
 [features]
